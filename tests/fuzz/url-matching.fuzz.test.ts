@@ -43,7 +43,8 @@ describe('URL matching under fuzz', () => {
 
     it('a host that merely ends with the entry host is not a subdomain of it', async () => {
         await fc.assert(fc.asyncProperty(host, fc.stringMatching(/^[a-z0-9]{1,8}$/), async (entryHost, prefix) => {
-            expect(await Svc.urlMatches(`https://${entryHost}/`, `https://${prefix}${entryHost}/`)).toBe(false);
+            const bare = entryHost.replace(/^www\./, '');
+            expect(await Svc.urlMatches(`https://${entryHost}/`, `https://${prefix}${bare}/`)).toBe(false);
         }), settings());
     });
 
