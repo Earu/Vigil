@@ -64,7 +64,11 @@ function newEpoch(): string {
 }
 
 function withEpoch(shared: Buffer, epoch: string): Buffer {
-    return Buffer.from(hkdfSync('sha256', shared, Buffer.from(epoch, 'base64'), 'vigil-pin-epoch', 32));
+    try {
+        return Buffer.from(hkdfSync('sha256', shared, Buffer.from(epoch, 'base64'), 'vigil-pin-epoch', 32));
+    } finally {
+        shared.fill(0);
+    }
 }
 
 async function readState(vault: PinVault, account: string): Promise<StateRead> {

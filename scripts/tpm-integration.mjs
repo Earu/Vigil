@@ -22,6 +22,8 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const tpm = require('../electron/native/tpm/index.js');
 const mode = process.argv[2];
+const PIN = Buffer.from('482915');
+const WRONG_PIN = Buffer.from('000000');
 
 function check(label, condition, detail) {
     assert.ok(condition, `${label}: ${JSON.stringify(detail)}`);
@@ -40,7 +42,7 @@ assert.equal(tpm.platform, mode === 'win' ? 'win' : 'linux', 'the native addon d
 if (mode === 'tcp') {
     const probe = tpm.probe();
     check('probe refuses the TCP simulator', !probe.ok, probe);
-    const sealed = await tpm.seal('Vigil PIN ci', Buffer.alloc(48, 7), '482915');
+    const sealed = await tpm.seal('Vigil PIN ci', Buffer.alloc(48, 7), PIN);
     check('seal refuses the TCP simulator', !sealed.ok && sealed.code === 'unavailable', sealed);
     const lockout = await tpm.lockout();
     check('lockout refuses the TCP simulator', !lockout.ok, lockout);
@@ -50,11 +52,11 @@ if (mode === 'tcp') {
     check('probe reaches /dev/tpmrm0', tpm.probe().ok, tpm.probe());
 
     const secret = Buffer.alloc(48, 7);
-    const sealed = await tpm.seal('Vigil PIN ci', secret, '482915');
+    const sealed = await tpm.seal('Vigil PIN ci', secret, PIN);
     check('seal', sealed.ok, sealed);
-    const opened = await tpm.unseal('Vigil PIN ci', '482915', sealed.sealed);
+    const opened = await tpm.unseal('Vigil PIN ci', PIN, sealed.sealed);
     check('unseal with the right PIN', opened.ok && opened.data.equals(secret), opened.code);
-    const refused = await tpm.unseal('Vigil PIN ci', '000000', sealed.sealed);
+    const refused = await tpm.unseal('Vigil PIN ci', WRONG_PIN, sealed.sealed);
     check('unseal with a wrong PIN', !refused.ok && refused.code === 'wrong-pin', refused);
 
     const fresh = await tpm.lockout();
@@ -91,23 +93,23 @@ if (mode === 'tcp') {
     check('probe reaches the Platform Crypto Provider', tpm.probe().ok, tpm.probe());
 
     const secret = Buffer.alloc(48, 7);
-    const sealed = await tpm.seal(name, secret, '482915');
+    const sealed = await tpm.seal(name, secret, PIN);
     check('seal', sealed.ok, sealed);
     try {
-        const opened = await tpm.unseal(name, '482915', sealed.sealed);
+        const opened = await tpm.unseal(name, PIN, sealed.sealed);
         check('unseal with the right PIN', opened.ok && opened.data.equals(secret), opened.code);
-        const refused = await tpm.unseal(name, '000000', sealed.sealed);
+        const refused = await tpm.unseal(name, WRONG_PIN, sealed.sealed);
         check('unseal with a wrong PIN', !refused.ok && refused.code === 'wrong-pin', refused);
 
         const forged = Buffer.from(sealed.sealed);
         forged[forged.length - 1] ^= 1;
-        const tampered = await tpm.unseal(name, '482915', forged);
+        const tampered = await tpm.unseal(name, PIN, forged);
         check('unseal refuses a forged signature before the PIN', !tampered.ok && tampered.code === 'tampered', tampered);
     } finally {
         const removed = await tpm.remove(name);
         check('remove', removed.ok, removed);
     }
-    const gone = await tpm.unseal(name, '482915', sealed.sealed);
+    const gone = await tpm.unseal(name, PIN, sealed.sealed);
     check('unseal after remove', !gone.ok && gone.code === 'not-found', gone);
 } else {
     console.error('usage: node scripts/tpm-integration.mjs tcp|device|win');
