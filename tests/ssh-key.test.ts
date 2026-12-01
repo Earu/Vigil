@@ -14,6 +14,8 @@ const manifest: Record<string, { type: string; fingerprint: string; publicBase64
     JSON.parse(fs.readFileSync(path.join(FIXTURES, 'manifest.json'), 'utf8'));
 
 const load = (name: string): Uint8Array => new Uint8Array(fs.readFileSync(path.join(FIXTURES, name)));
+// Passphrases reach the parser as bytes, as they cross IPC
+const utf8 = (text: string) => new TextEncoder().encode(text);
 
 // The private parts must be the key ssh-keygen wrote: rebuild a Node key
 // from them and check a signature against the .pub file
@@ -131,7 +133,7 @@ describe('private key parsing', () => {
 
     for (const [name, passphrase] of cases) {
         it(`reads ${name} to the public key ssh-keygen wrote, and the private half signs`, async () => {
-            const key = await parsePrivateKey(load(name), passphrase);
+            const key = await parsePrivateKey(load(name), utf8(passphrase));
             expect(key.type).toBe(manifest[name].type);
             expect(key.publicBlob.toString('base64')).toBe(manifest[name].publicBase64);
             expect(key.fingerprint).toBe(manifest[name].fingerprint);
@@ -142,19 +144,19 @@ describe('private key parsing', () => {
 
     it('keeps the comment from an OpenSSH file and has none for PEM', async () => {
         expect((await parsePrivateKey(load('ed25519_plain'))).comment).toBe('vigil-test');
-        expect((await parsePrivateKey(load('ed25519_enc'), PASSPHRASE)).comment).toBe('vigil-enc');
+        expect((await parsePrivateKey(load('ed25519_enc'), utf8(PASSPHRASE))).comment).toBe('vigil-enc');
         expect((await parsePrivateKey(load('rsa_pem'))).comment).toBe('');
     });
 
     it('tells a missing passphrase from a wrong one', async () => {
         for (const name of ['ed25519_enc', 'ed25519_gcm', 'rsa_pem_enc', 'ecdsa521_pkcs8_enc']) {
-            await expect(parsePrivateKey(load(name), '')).rejects.toThrow(expect.objectContaining({ code: 'passphrase' }));
-            await expect(parsePrivateKey(load(name), 'wrong')).rejects.toThrow(expect.objectContaining({ code: 'passphrase' }));
+            await expect(parsePrivateKey(load(name), utf8(''))).rejects.toThrow(expect.objectContaining({ code: 'passphrase' }));
+            await expect(parsePrivateKey(load(name), utf8('wrong'))).rejects.toThrow(expect.objectContaining({ code: 'passphrase' }));
         }
     });
 
     it('refuses what it cannot handle with a reason rather than garbage', async () => {
-        await expect(parsePrivateKey(load('ed25519_chacha'), PASSPHRASE)).rejects.toThrow(expect.objectContaining({ code: 'unsupported' }));
+        await expect(parsePrivateKey(load('ed25519_chacha'), utf8(PASSPHRASE))).rejects.toThrow(expect.objectContaining({ code: 'unsupported' }));
         await expect(parsePrivateKey(Buffer.from('PuTTY-User-Key-File-3: ssh-ed25519\n'))).rejects.toThrow(expect.objectContaining({ code: 'unsupported' }));
         await expect(parsePrivateKey(Buffer.from('hello'))).rejects.toThrow(SshKeyError);
         await expect(parsePrivateKey(Buffer.from('-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n')))
@@ -199,11 +201,11 @@ describe('private key parsing', () => {
         };
         for (const rounds of [4227858436, 1025, 0]) {
             const start = performance.now();
-            await expect(parsePrivateKey(withRounds(rounds), PASSPHRASE)).rejects.toThrow(expect.objectContaining({ code: 'unsupported' }));
+            await expect(parsePrivateKey(withRounds(rounds), utf8(PASSPHRASE))).rejects.toThrow(expect.objectContaining({ code: 'unsupported' }));
             expect(performance.now() - start).toBeLessThan(200);
         }
         // Rewritten with its real count, the file still opens
-        expect((await parsePrivateKey(withRounds(4), PASSPHRASE)).type).toBe('ssh-ed25519');
+        expect((await parsePrivateKey(withRounds(4), utf8(PASSPHRASE))).type).toBe('ssh-ed25519');
     });
 
     // The derivation runs in the main process, where holding the thread for
@@ -223,7 +225,7 @@ describe('private key parsing', () => {
             setImmediate(count);
         };
         setImmediate(count);
-        await parsePrivateKey(load('ed25519_enc'), PASSPHRASE);
+        await parsePrivateKey(load('ed25519_enc'), utf8(PASSPHRASE));
         deriving = false;
         expect(turns).toBeGreaterThanOrEqual(3);
     });
@@ -244,10 +246,10 @@ describe('private key parsing', () => {
         const body = patched.toString('base64').match(/.{1,70}/g)!.join('\n');
         const file = Buffer.from(`-----BEGIN OPENSSH PRIVATE KEY-----\n${body}\n-----END OPENSSH PRIVATE KEY-----\n`);
 
-        await expect(parsePrivateKey(file, PASSPHRASE)).rejects.toThrow(expect.objectContaining({ code: 'format' }));
+        await expect(parsePrivateKey(file, utf8(PASSPHRASE))).rejects.toThrow(expect.objectContaining({ code: 'format' }));
         // The untouched file still opens, so the check is reading the tamper
         // rather than refusing the fixture
-        expect((await parsePrivateKey(load('ed25519_enc'), PASSPHRASE)).fingerprint)
+        expect((await parsePrivateKey(load('ed25519_enc'), utf8(PASSPHRASE))).fingerprint)
             .toBe(manifest.ed25519_enc.fingerprint);
     });
 

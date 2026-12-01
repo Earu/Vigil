@@ -145,6 +145,20 @@ export function revealWindows(): void {
     else createWindow();
 }
 
+// A lock leaves what the session decrypted in the renderer's heap, and a
+// reload alone keeps the same process (checked on Electron 44). Killing it
+// first makes the reload start a fresh one; the old one is gone by the time
+// render-process-gone fires. The render-process-gone handler in createWindow
+// runs too, which on a locked window has nothing left to release
+export function recycleRenderer(win: BrowserWindow): void {
+    if (win.isDestroyed()) return;
+    const contents = win.webContents;
+    contents.once('render-process-gone', () => {
+        if (!win.isDestroyed()) contents.reload();
+    });
+    contents.forcefullyCrashRenderer();
+}
+
 export function lockAllWindows(): void {
     for (const win of BrowserWindow.getAllWindows()) {
         if (!win.isDestroyed()) win.webContents.send('trigger-lock');

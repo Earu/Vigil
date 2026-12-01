@@ -1982,6 +1982,14 @@ export class KeepassDatabaseService {
         return run;
     }
 
+    // Once nothing holds the save lock, including a save queued behind the
+    // running one, which takes the lock before the running one settles
+    static async savesSettled(): Promise<void> {
+        while (this.saveInFlight) {
+            await this.currentSave;
+        }
+    }
+
     private static releaseSaveLock(): void {
         this.saveInFlight = false;
         const queued = this.queuedSave;

@@ -22,10 +22,11 @@ const state = vi.hoisted(() => ({
         // Every Touch ID prompt the code asks for: releasing a key is the
         // only thing that raises one, so this counts them
         reads: 0,
+        lastRead: null as Buffer | null,
         canPromptTouchID: true,
         pinSupported: true,
         pinIgnored: false,
-        pinSecrets: new Map<string, { data: Buffer; pin: string }>(),
+        pinSecrets: new Map<string, { data: Buffer; pin: Buffer }>(),
         pinStates: new Map<string, Buffer>(),
     },
     hardwareUuid: '1234-ABCD' as string | null,
@@ -63,21 +64,23 @@ vi.mock('../electron/native/touchid', () => ({
         state.touch.reads++;
         if (state.touch.readBehaviour !== 'ok') return { ok: false, code: state.touch.readBehaviour };
         const data = state.touch.secrets.get(account);
-        return data ? { ok: true, data } : { ok: false, code: 'not-found' };
+        if (!data) return { ok: false, code: 'not-found' };
+        state.touch.lastRead = Buffer.from(data);
+        return { ok: true, data: state.touch.lastRead };
     },
     deleteSecret: async (account: string) => { state.touch.secrets.delete(account); return { ok: true }; },
     hasSecret: async (account: string) => ({ ok: true, present: state.touch.secrets.has(account) }),
     pinSupported: () => state.touch.pinSupported,
-    setPinSecret: async (account: string, data: Buffer, pin: string) => {
+    setPinSecret: async (account: string, data: Buffer, pin: Buffer) => {
         if (!state.touch.acceptWrites) return { ok: false, code: 'missing-entitlement' };
-        state.touch.pinSecrets.set(account, { data: Buffer.from(data), pin });
+        state.touch.pinSecrets.set(account, { data: Buffer.from(data), pin: Buffer.from(pin) });
         return { ok: true };
     },
-    getPinSecret: async (account: string, pin: string) => {
+    getPinSecret: async (account: string, pin: Buffer) => {
         await new Promise(resolve => setTimeout(resolve, 1));
         const item = state.touch.pinSecrets.get(account);
         if (!item) return { ok: false, code: 'not-found' };
-        if (item.pin !== pin && !state.touch.pinIgnored) return { ok: false, code: 'auth-failed' };
+        if (!item.pin.equals(pin) && !state.touch.pinIgnored) return { ok: false, code: 'auth-failed' };
         return { ok: true, data: Buffer.from(item.data) };
     },
     deletePinSecret: async (account: string) => { state.touch.pinSecrets.delete(account); return { ok: true }; },
@@ -110,6 +113,14 @@ const SALT = 'ab'.repeat(32);
 fs.writeFileSync(path.join(state.userData, '.salt'), SALT);
 
 const bio = await import('../electron/src/biometrics');
+
+// The password crosses as UTF-8 bytes both ways; the release is read back
+// as text for the assertions
+const utf8 = (text: string) => new TextEncoder().encode(text);
+async function release(dbPath: string, pin?: string) {
+    const result = await bio.getBiometricPassword(dbPath, pin === undefined ? undefined : Buffer.from(pin));
+    return result.password ? { ...result, password: result.password.toString('utf8') } : result;
+}
 
 const DB = '/Users/someone/vault.kdbx';
 const ACCOUNT = `${DB}_${SALT}`;
@@ -160,17 +171,17 @@ beforeEach(() => {
 describe('enabling biometric unlock on macOS', () => {
     it('seals the password under the keychain key on a signed build', async () => {
         await persistentMode();
-        expect(await bio.enableBiometrics(DB, 'hunter2')).toEqual({ success: true });
+        expect(await bio.enableBiometrics(DB, utf8('hunter2'))).toEqual({ success: true });
         expect(state.keytar.get(ACCOUNT)).toMatch(/^v3:/);
         expect(state.touch.secrets.has(ACCOUNT)).toBe(true);
 
         expect(await bio.hasBiometricsEnabled(DB)).toEqual({ success: true, enabled: true, armed: true, method: 'touch-id' });
-        expect(await bio.getBiometricPassword(DB)).toEqual({ success: true, password: 'hunter2' });
+        expect(await release(DB)).toEqual({ success: true, password: 'hunter2' });
     });
 
     it('refuses on a build the keychain rejects, storing nothing', async () => {
         unsignedBuild();
-        const result = await bio.enableBiometrics(DB, 'hunter2');
+        const result = await bio.enableBiometrics(DB, utf8('hunter2'));
         expect(result.success).toBe(false);
         expect(result.error).toMatch(/signed build/);
         expect(state.keytar.size).toBe(0);
@@ -182,7 +193,7 @@ describe('enabling biometric unlock on macOS', () => {
 
     it('refuses when the addon is not built, storing nothing', async () => {
         state.touch.loaded = false;
-        expect((await bio.enableBiometrics(DB, 'hunter2')).success).toBe(false);
+        expect((await bio.enableBiometrics(DB, utf8('hunter2'))).success).toBe(false);
         expect(state.keytar.size).toBe(0);
     });
 
@@ -190,7 +201,7 @@ describe('enabling biometric unlock on macOS', () => {
         // Used to fall through to the prompt-only scheme while the UI kept
         // reporting the unlock as hardware backed
         state.touch.readBehaviour = 'auth-failed';
-        const result = await bio.enableBiometrics(DB, 'hunter2');
+        const result = await bio.enableBiometrics(DB, utf8('hunter2'));
         expect(result.success).toBe(false);
         expect(result.error).toMatch(/did not release/);
         expect(state.keytar.size).toBe(0);
@@ -199,7 +210,7 @@ describe('enabling biometric unlock on macOS', () => {
 
     it('reports a cancelled confirmation as such, storing nothing', async () => {
         state.touch.readBehaviour = 'canceled';
-        const result = await bio.enableBiometrics(DB, 'hunter2');
+        const result = await bio.enableBiometrics(DB, utf8('hunter2'));
         expect(result.error).toMatch(/cancelled/);
         expect(state.keytar.size).toBe(0);
     });
@@ -225,7 +236,7 @@ describe('a blob in an outdated format', () => {
 
     it('is discarded at unlock with a re-enable message, releasing nothing', async () => {
         state.keytar.set(ACCOUNT, legacyBlob('hunter2'));
-        const result = await bio.getBiometricPassword(DB);
+        const result = await release(DB);
         expect(result.success).toBe(false);
         expect(result.password).toBeUndefined();
         expect(result.retry).toBeFalsy();
@@ -237,27 +248,35 @@ describe('a blob in an outdated format', () => {
 describe('session-scoped mode on macOS (the default)', () => {
     it('is the default: nothing that opens the password is written to disk', async () => {
         expect(bio.getBiometricsConfig()).toEqual({ requirePasswordAfterRestart: true });
-        expect((await bio.enableBiometrics(DB, 'hunter2')).success).toBe(true);
+        expect((await bio.enableBiometrics(DB, utf8('hunter2'))).success).toBe(true);
         // The only thing on disk is the intent marker
         expect(state.keytar.get(ACCOUNT)).toBe('v3-session:');
         expect(state.touch.secrets.has(ACCOUNT)).toBe(true);
     });
 
     it('releases after a Touch ID read, and a restart disarms it', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
         expect(state.touch.reads).toBe(1); // the enrolment read-back, which is the consent
 
         expect(await bio.hasBiometricsEnabled(DB)).toMatchObject({ enabled: true, armed: true });
-        expect(await bio.getBiometricPassword(DB)).toEqual({ success: true, password: 'hunter2' });
+        expect(await release(DB)).toEqual({ success: true, password: 'hunter2' });
         expect(state.touch.reads).toBe(2); // the release read
 
         restart();
         expect(await bio.hasBiometricsEnabled(DB)).toMatchObject({ enabled: true, armed: false });
-        const disarmed = await bio.getBiometricPassword(DB);
+        const disarmed = await release(DB);
         expect(disarmed.success).toBe(false);
         expect(disarmed.password).toBeUndefined();
         expect(disarmed.retry).toBe(true); // the setup must survive
         expect(disarmed.error).toMatch(/Touch ID/);
+    });
+
+    it('wipes the keychain key it was handed once the password is out', async () => {
+        await bio.enableBiometrics(DB, utf8('hunter2'));
+        const released = await bio.getBiometricPassword(DB);
+        expect(released.password?.toString()).toBe('hunter2');
+        expect(state.touch.lastRead?.every(byte => byte === 0)).toBe(true);
+        expect(await release(DB)).toEqual({ success: true, password: 'hunter2' });
     });
 
     // Unlike Windows, where the Hello signature IS the key and a re-arm cannot
@@ -265,76 +284,76 @@ describe('session-scoped mode on macOS (the default)', () => {
     // anyway would decide nothing and only habituate the user to one more
     // Touch ID dialog right after they typed the master password
     it('re-arms after a restart without a second prompt', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
         restart();
 
         const before = state.touch.reads;
-        expect((await bio.enableBiometrics(DB, 'hunter2')).success).toBe(true);
+        expect((await bio.enableBiometrics(DB, utf8('hunter2'))).success).toBe(true);
         expect(state.touch.reads).toBe(before);
         expect(state.keytar.get(ACCOUNT)).toBe('v3-session:');
         expect(await bio.hasBiometricsEnabled(DB)).toMatchObject({ enabled: true, armed: true });
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     // The arming key is regenerated every time, so a copy of the keychain item
     // taken before a restart opens nothing afterwards
     it('arms under a fresh wrapping key each time', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
         const first = Buffer.from(state.touch.secrets.get(ACCOUNT)!);
         restart();
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
         expect(state.touch.secrets.get(ACCOUNT)).not.toEqual(first);
     });
 
     it('a dismissed Touch ID prompt releases nothing and keeps the setup', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
 
         state.touch.readBehaviour = 'canceled';
-        const result = await bio.getBiometricPassword(DB);
+        const result = await release(DB);
         expect(result).toMatchObject({ success: false, retry: true });
         expect(result.password).toBeUndefined();
         expect(result.error).toMatch(/cancelled/);
 
         state.touch.readBehaviour = 'ok';
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     it('a failed Touch ID check releases nothing and keeps the setup', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
 
         state.touch.readBehaviour = 'auth-failed';
-        expect(await bio.getBiometricPassword(DB)).toMatchObject({ success: false, retry: true });
+        expect(await release(DB)).toMatchObject({ success: false, retry: true });
 
         state.touch.readBehaviour = 'ok';
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     // BiometryCurrentSet: macOS drops the item when the enrolled fingerprints
     // change, so the session copy can never open again
     it('an enrolment change disarms the session copy instead of releasing it', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
 
         state.touch.secrets.delete(ACCOUNT);
-        const result = await bio.getBiometricPassword(DB);
+        const result = await release(DB);
         expect(result).toMatchObject({ success: false, retry: true });
         expect(result.password).toBeUndefined();
         // Still enrolled, just unarmed: the vault is not torn down
         expect(await bio.hasBiometricsEnabled(DB)).toMatchObject({ enabled: true, armed: false });
 
-        expect((await bio.enableBiometrics(DB, 'hunter2')).success).toBe(true);
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await bio.enableBiometrics(DB, utf8('hunter2'))).success).toBe(true);
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     it('holds no plaintext password in memory between arming and release', async () => {
         const secret = 'correct horse battery staple ' + randomBytes(8).toString('hex');
-        await bio.enableBiometrics(DB, secret);
+        await bio.enableBiometrics(DB, utf8(secret));
 
         const retained = JSON.stringify(bio.sessionStateForTests(), (_key, value) =>
             Buffer.isBuffer(value) ? value.toString('base64') : value);
         expect(retained).not.toContain(secret);
         expect(retained).not.toContain(Buffer.from(secret).toString('base64'));
         expect(retained).not.toContain(Buffer.from(secret).toString('hex'));
-        expect((await bio.getBiometricPassword(DB)).password).toBe(secret);
+        expect((await release(DB)).password).toBe(secret);
     });
 
     // Turning the setting on is a decision about every vault, including the
@@ -343,10 +362,10 @@ describe('session-scoped mode on macOS (the default)', () => {
     // phished Touch ID prompt to open
     it('retires every pre-existing persistent blob when switched on', async () => {
         await persistentMode();
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
         const dormant = '/Users/someone/dormant.kdbx';
         const dormantAccount = `${dormant}_${SALT}`;
-        await bio.enableBiometrics(dormant, 'sleepy');
+        await bio.enableBiometrics(dormant, utf8('sleepy'));
         expect(state.keytar.get(ACCOUNT)).toMatch(/^v3:/);
 
         await bio.setBiometricsConfig({ requirePasswordAfterRestart: true });
@@ -357,20 +376,20 @@ describe('session-scoped mode on macOS (the default)', () => {
         expect(state.touch.secrets.has(ACCOUNT)).toBe(false);
         expect(state.touch.secrets.has(dormantAccount)).toBe(false);
 
-        const frozen = await bio.getBiometricPassword(DB);
+        const frozen = await release(DB);
         expect(frozen).toMatchObject({ success: false, retry: true });
         expect(await bio.hasBiometricsEnabled(DB)).toMatchObject({ enabled: true, armed: false });
 
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
         expect(state.keytar.get(ACCOUNT)).toBe('v3-session:');
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     // A blob written by a version whose default was persistence, met by this
     // one under the new default: retired the first time anything looks
     it('retires persistent blobs from before the default changed', async () => {
         await persistentMode();
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
 
         // The config file goes, as for an install that never had one
         fs.rmSync(CONFIG());
@@ -378,12 +397,12 @@ describe('session-scoped mode on macOS (the default)', () => {
         expect(await bio.hasBiometricsEnabled(DB)).toMatchObject({ enabled: true, armed: false });
         expect(state.keytar.get(ACCOUNT)).toBe('v3-session:');
 
-        const disarmed = await bio.getBiometricPassword(DB);
+        const disarmed = await release(DB);
         expect(disarmed).toMatchObject({ success: false, retry: true });
         expect(disarmed.password).toBeUndefined();
 
-        expect((await bio.enableBiometrics(DB, 'hunter2')).success).toBe(true);
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await bio.enableBiometrics(DB, utf8('hunter2'))).success).toBe(true);
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     // The sweep only covers what findCredentials reports, and macOS has no
@@ -393,7 +412,7 @@ describe('session-scoped mode on macOS (the default)', () => {
     // a copy on disk that one Touch ID prompt opens
     it('retires a persistent blob the sweep cannot enumerate, at status check', async () => {
         await persistentMode();
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
         expect(state.keytar.get(ACCOUNT)?.startsWith('v3:')).toBe(true);
 
         fs.rmSync(CONFIG());
@@ -407,13 +426,13 @@ describe('session-scoped mode on macOS (the default)', () => {
 
     it('retires a persistent blob the sweep cannot enumerate, at unlock', async () => {
         await persistentMode();
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
 
         fs.rmSync(CONFIG());
         restart();
         state.keytarEnumerable = false;
 
-        const disarmed = await bio.getBiometricPassword(DB);
+        const disarmed = await release(DB);
         expect(disarmed).toMatchObject({ success: false, retry: true });
         expect(disarmed.password).toBeUndefined();
         expect(state.keytar.get(ACCOUNT)).toBe('v3-session:');
@@ -421,7 +440,7 @@ describe('session-scoped mode on macOS (the default)', () => {
     });
 
     it('turning the setting off re-seals armed vaults persistently', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
 
         const before = state.touch.reads;
         await persistentMode();
@@ -432,34 +451,34 @@ describe('session-scoped mode on macOS (the default)', () => {
 
         // And it survives a restart, as persistence promises
         restart();
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     it('keeps a vault session-scoped when the re-seal prompt is refused', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
 
         state.touch.readBehaviour = 'canceled';
         await persistentMode();
         expect(state.keytar.get(ACCOUNT)).toBe('v3-session:');
 
         state.touch.readBehaviour = 'ok';
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     it('disable clears the marker, the memory half and the keychain key', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
 
         expect((await bio.disableBiometrics(DB)).success).toBe(true);
         expect(state.keytar.has(ACCOUNT)).toBe(false);
         expect(state.touch.secrets.has(ACCOUNT)).toBe(false);
-        const result = await bio.getBiometricPassword(DB);
+        const result = await release(DB);
         expect(result.success).toBe(false);
         expect(result.error).toContain('No password found');
     });
 
     it('refuses to arm on a build the keychain rejects, storing nothing', async () => {
         unsignedBuild();
-        expect((await bio.enableBiometrics(DB, 'hunter2')).success).toBe(false);
+        expect((await bio.enableBiometrics(DB, utf8('hunter2'))).success).toBe(false);
         expect(state.keytar.size).toBe(0);
         expect(bio.sessionStateForTests()).toEqual([]);
     });
@@ -467,7 +486,7 @@ describe('session-scoped mode on macOS (the default)', () => {
 
 describe('PIN unlock on macOS', () => {
     const PIN = '482915';
-    const enablePin = (pin = PIN) => bio.enableBiometrics(DB, 'hunter2', { method: 'pin', pin });
+    const enablePin = (pin = PIN) => bio.enableBiometrics(DB, utf8('hunter2'), { method: 'pin', pin: Buffer.from(pin) });
 
     it('enrols session-scoped by default and releases with the PIN', async () => {
         expect(await enablePin()).toEqual({ success: true });
@@ -476,7 +495,7 @@ describe('PIN unlock on macOS', () => {
         expect(state.touch.reads).toBe(0);
 
         expect(await bio.hasBiometricsEnabled(DB)).toEqual({ success: true, enabled: true, armed: true, method: 'pin' });
-        expect(await bio.getBiometricPassword(DB, PIN)).toEqual({ success: true, password: 'hunter2' });
+        expect(await release(DB, PIN)).toEqual({ success: true, password: 'hunter2' });
     });
 
     it('refuses a PIN that is not 6 to 32 digits, storing nothing', async () => {
@@ -492,19 +511,19 @@ describe('PIN unlock on macOS', () => {
     it('counts wrong PINs, and a right one resets the count', async () => {
         await enablePin();
 
-        expect(await bio.getBiometricPassword(DB, '000000')).toEqual({
+        expect(await release(DB, '000000')).toEqual({
             success: false, retry: true, error: 'Incorrect PIN, 4 attempts left',
         });
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN, 3 attempts left');
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN, 3 attempts left');
+        expect((await release(DB, PIN)).password).toBe('hunter2');
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
     });
 
     it('turns PIN unlock off after five wrong PINs', async () => {
         await enablePin();
-        for (let i = 0; i < 4; i++) await bio.getBiometricPassword(DB, '000000');
+        for (let i = 0; i < 4; i++) await release(DB, '000000');
 
-        const lockedOut = await bio.getBiometricPassword(DB, '000000');
+        const lockedOut = await release(DB, '000000');
         expect(lockedOut.success).toBe(false);
         expect(lockedOut.retry).toBeFalsy();
         expect(lockedOut.error).toMatch(/Too many incorrect PINs/);
@@ -512,7 +531,7 @@ describe('PIN unlock on macOS', () => {
         expect(state.touch.pinSecrets.has(ACCOUNT)).toBe(false);
         expect(state.touch.pinStates.has(ACCOUNT)).toBe(false);
 
-        expect((await bio.getBiometricPassword(DB, PIN)).success).toBe(false);
+        expect((await release(DB, PIN)).success).toBe(false);
     });
 
     it('refuses a key store that releases the key for a wrong PIN', async () => {
@@ -527,33 +546,33 @@ describe('PIN unlock on macOS', () => {
 
     it('a PIN that is not digits is refused without spending an attempt', async () => {
         await enablePin();
-        expect(await bio.getBiometricPassword(DB, 'abcdef')).toMatchObject({ success: false, retry: true, error: 'A PIN is 6 to 32 digits' });
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
+        expect(await release(DB, 'abcdef')).toMatchObject({ success: false, retry: true, error: 'A PIN is 6 to 32 digits' });
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
     });
 
     it('counts parallel guesses one by one', async () => {
         await enablePin();
         const guesses = await Promise.all(Array.from({ length: 20 }, (_, i) =>
-            bio.getBiometricPassword(DB, String(100000 + i))));
+            release(DB, String(100000 + i))));
 
         expect(guesses.filter(result => result.error?.startsWith('Incorrect PIN'))).toHaveLength(4);
         expect(guesses.filter(result => result.error?.startsWith('Too many'))).toHaveLength(1);
         expect(state.touch.pinSecrets.has(ACCOUNT)).toBe(false);
-        expect((await bio.getBiometricPassword(DB, PIN)).success).toBe(false);
+        expect((await release(DB, PIN)).success).toBe(false);
     });
 
     it('keeps the count across a restart', async () => {
         await enablePin();
-        for (let i = 0; i < 3; i++) await bio.getBiometricPassword(DB, '000000');
+        for (let i = 0; i < 3; i++) await release(DB, '000000');
 
         restart();
-        await bio.enableBiometrics(DB, 'hunter2');
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN, 1 attempt left');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN, 1 attempt left');
     });
 
     it('asks for the PIN rather than releasing without one', async () => {
         await enablePin();
-        const result = await bio.getBiometricPassword(DB);
+        const result = await release(DB);
         expect(result).toMatchObject({ success: false, retry: true, error: 'Enter your PIN' });
         expect(result.password).toBeUndefined();
     });
@@ -563,20 +582,20 @@ describe('PIN unlock on macOS', () => {
         restart();
 
         expect(await bio.hasBiometricsEnabled(DB)).toMatchObject({ enabled: true, armed: false, method: 'pin' });
-        expect((await bio.getBiometricPassword(DB, PIN)).success).toBe(false);
+        expect((await release(DB, PIN)).success).toBe(false);
 
-        expect(await bio.enableBiometrics(DB, 'hunter2')).toEqual({ success: true });
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect(await bio.enableBiometrics(DB, utf8('hunter2'))).toEqual({ success: true });
+        expect((await release(DB, PIN)).password).toBe('hunter2');
     });
 
     it('a new password reseals under the existing PIN', async () => {
         await enablePin();
-        expect(await bio.enableBiometrics(DB, 'new-pass')).toEqual({ success: true });
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('new-pass');
+        expect(await bio.enableBiometrics(DB, utf8('new-pass'))).toEqual({ success: true });
+        expect((await release(DB, PIN)).password).toBe('new-pass');
     });
 
     it('switching methods replaces the enrollment and its keys', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
         expect(state.touch.secrets.has(ACCOUNT)).toBe(true);
 
         await enablePin();
@@ -584,23 +603,23 @@ describe('PIN unlock on macOS', () => {
         expect(state.touch.secrets.has(ACCOUNT)).toBe(false);
         expect((await bio.hasBiometricsEnabled(DB)).method).toBe('pin');
 
-        expect(await bio.enableBiometrics(DB, 'hunter2', { method: 'touch-id' })).toEqual({ success: true });
+        expect(await bio.enableBiometrics(DB, utf8('hunter2'), { method: 'touch-id' })).toEqual({ success: true });
         expect(state.keytar.get(ACCOUNT)).toBe('v3-session:');
         expect(state.touch.pinSecrets.has(ACCOUNT)).toBe(false);
         expect(state.touch.pinStates.has(ACCOUNT)).toBe(false);
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     it('a refused switch keeps the current enrollment', async () => {
-        await bio.enableBiometrics(DB, 'hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
         expect((await enablePin('12')).success).toBe(false);
         expect(state.keytar.get(ACCOUNT)).toBe('v3-session:');
-        expect((await bio.getBiometricPassword(DB)).password).toBe('hunter2');
+        expect((await release(DB)).password).toBe('hunter2');
     });
 
     it('holds neither the password nor the PIN in memory between arming and release', async () => {
         const secret = 'correct horse battery staple ' + randomBytes(8).toString('hex');
-        await bio.enableBiometrics(DB, secret, { method: 'pin', pin: PIN });
+        await bio.enableBiometrics(DB, utf8(secret), { method: 'pin', pin: Buffer.from(PIN) });
 
         const retained = JSON.stringify(bio.sessionStateForTests(), (_key, value) =>
             Buffer.isBuffer(value) ? value.toString('base64') : value);
@@ -609,7 +628,7 @@ describe('PIN unlock on macOS', () => {
             expect(retained).not.toContain(Buffer.from(value).toString('base64'));
             expect(retained).not.toContain(Buffer.from(value).toString('hex'));
         }
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe(secret);
+        expect((await release(DB, PIN)).password).toBe(secret);
     });
 
     it('persists when the restart lock is off, and survives a restart', async () => {
@@ -618,7 +637,7 @@ describe('PIN unlock on macOS', () => {
         expect(state.keytar.get(ACCOUNT)).toMatch(/^pin1:/);
 
         restart();
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect((await release(DB, PIN)).password).toBe('hunter2');
     });
 
     it('turning the restart lock on retires the PIN blob but keeps the PIN', async () => {
@@ -629,8 +648,8 @@ describe('PIN unlock on macOS', () => {
         expect(state.keytar.get(ACCOUNT)).toBe('pin1-session:');
         expect(state.touch.pinSecrets.has(ACCOUNT)).toBe(true);
 
-        await bio.enableBiometrics(DB, 'hunter2');
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        await bio.enableBiometrics(DB, utf8('hunter2'));
+        expect((await release(DB, PIN)).password).toBe('hunter2');
     });
 
     it('a copy of a retired PIN blob no longer opens', async () => {
@@ -641,7 +660,7 @@ describe('PIN unlock on macOS', () => {
         await bio.setBiometricsConfig({ requirePasswordAfterRestart: true });
         await persistentMode();
         state.keytar.set(ACCOUNT, copy);
-        const result = await bio.getBiometricPassword(DB, PIN);
+        const result = await release(DB, PIN);
         expect(result.success).toBe(false);
         expect(result.password).toBeUndefined();
     });
@@ -651,10 +670,10 @@ describe('PIN unlock on macOS', () => {
         await persistentMode();
         expect(state.keytar.get(ACCOUNT)).toBe('pin1-session:');
 
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect((await release(DB, PIN)).password).toBe('hunter2');
         expect(state.keytar.get(ACCOUNT)).toMatch(/^pin1:/);
         restart();
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect((await release(DB, PIN)).password).toBe('hunter2');
     });
 
     it('disable removes the PIN key and its state', async () => {
@@ -669,7 +688,7 @@ describe('PIN unlock on macOS', () => {
         state.touch.canPromptTouchID = false;
         expect(await bio.getBiometricsInfo()).toMatchObject({ available: true, methods: ['pin'] });
 
-        const withoutPin = await bio.enableBiometrics(DB, 'hunter2');
+        const withoutPin = await bio.enableBiometrics(DB, utf8('hunter2'));
         expect(withoutPin.success).toBe(false);
         expect(withoutPin.error).toMatch(/Set a PIN/);
         expect((await enablePin()).success).toBe(true);

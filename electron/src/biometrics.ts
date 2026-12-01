@@ -190,16 +190,21 @@ export async function setBiometricsConfig(config: BiometricsConfig): Promise<{ s
     for (const [key, entry] of [...sessionPasswords]) {
         const provider = platformProviders().find(candidate => candidate.id === entry.providerId);
         if (!provider || provider.needsPin) continue;
+        let secret: Buffer | null = null;
+        let password: Buffer | null = null;
         try {
             const seal = provider.persistent.sealer();
             if (!seal) continue;
             const binding = provider.session.binding(entry.sealed);
-            const secret = await provider.release(entry.target, binding);
-            const password = provider.session.open(entry.sealed, secret);
+            secret = await provider.release(entry.target, binding);
+            password = provider.session.open(entry.sealed, secret);
             await keytar?.setPassword(SERVICE_NAME, key, seal(password, { secret, binding }));
             sessionPasswords.delete(key);
         } catch (error) {
             console.error('Keeping a vault session-scoped, the re-seal was refused:', error);
+        } finally {
+            secret?.fill(0);
+            password?.fill(0);
         }
     }
     return { success: true };
@@ -310,10 +315,12 @@ export async function hasBiometricsEnabled(dbPath: string):
 
 export interface EnableOptions {
     method?: QuickUnlockMethod;
-    pin?: string;
+    // ASCII digits as bytes; the caller wipes them once this settles
+    pin?: Buffer;
 }
 
-export async function enableBiometrics(dbPath: string, password: string, options: EnableOptions = {}):
+// The caller owns `password` and wipes it once this settles
+export async function enableBiometrics(dbPath: string, password: Uint8Array, options: EnableOptions = {}):
     Promise<{ success: boolean, error?: string }> {
     try {
         if (!await isBiometricsAvailable()) {
@@ -356,28 +363,33 @@ export async function enableBiometrics(dbPath: string, password: string, options
             throw error;
         }
 
-        sessionPasswords.delete(target.account);
-        if (switching) await current.remove(target);
+        try {
+            sessionPasswords.delete(target.account);
+            if (switching) await current.remove(target);
 
-        if (seal) {
-            await keytar?.setPassword(SERVICE_NAME, target.account, seal(password, material));
-            console.info(`${provider.method} unlock stored persistently`);
+            if (seal) {
+                await keytar?.setPassword(SERVICE_NAME, target.account, seal(password, material));
+                console.info(`${provider.method} unlock stored persistently`);
+                return { success: true };
+            }
+
+            // Session-scoped: keytar holds only the intent marker and the sealed
+            // password stays in this process's memory
+            sessionPasswords.set(target.account, { providerId: provider.id, target, sealed: provider.session.seal(password, material) });
+            await keytar?.setPassword(SERVICE_NAME, target.account, provider.sessionMarker);
+            console.info(`${provider.method} unlock armed for this session (${enrolled ? 're-arm' : 'first enrol'})`);
             return { success: true };
+        } finally {
+            material.secret.fill(0);
         }
-
-        // Session-scoped: keytar holds only the intent marker and the sealed
-        // password stays in this process's memory
-        sessionPasswords.set(target.account, { providerId: provider.id, target, sealed: provider.session.seal(password, material) });
-        await keytar?.setPassword(SERVICE_NAME, target.account, provider.sessionMarker);
-        console.info(`${provider.method} unlock armed for this session (${enrolled ? 're-arm' : 'first enrol'})`);
-        return { success: true };
     } catch (error) {
         console.error('Failed to enable biometrics:', error);
         return { success: false, error: 'Failed to enable biometric authentication' };
     }
 }
 
-type UnlockResult = { success: boolean, error?: string, password?: string, retry?: boolean };
+// The caller owns `password` and wipes it once it has been handed on
+type UnlockResult = { success: boolean, error?: string, password?: Buffer, retry?: boolean };
 
 // The outcomes a refused release shares between the two scopes: a PIN typed
 // wrong keeps the setup, one the provider gave up on (too many wrong PINs, key
@@ -398,7 +410,7 @@ async function refusedRelease(provider: QuickUnlockProvider, account: string, er
     return { success: false, retry: true, error: 'Biometric authentication failed' };
 }
 
-async function releaseSession(provider: QuickUnlockProvider, account: string, pin?: string): Promise<UnlockResult> {
+async function releaseSession(provider: QuickUnlockProvider, account: string, pin?: Buffer): Promise<UnlockResult> {
     const entry = sessionPasswords.get(account);
     if (!entry || entry.providerId !== provider.id) {
         // Post-restart: nothing on disk can release the password, by
@@ -421,31 +433,35 @@ async function releaseSession(provider: QuickUnlockProvider, account: string, pi
         return await refusedRelease(provider, account, error);
     }
 
-    let password: string;
     try {
-        password = provider.session.open(entry.sealed, secret);
-    } catch {
-        // Key material that no longer opens the copy (Hello was reset) never
-        // will, so it goes and the next password unlock re-arms
-        sessionPasswords.delete(account);
-        return { success: false, retry: true, error: masterPasswordNeededMessage(provider) };
-    }
-
-    if (!getBiometricsConfig().requirePasswordAfterRestart) {
+        let password: Buffer;
         try {
-            const seal = provider.persistent.sealer();
-            if (seal) {
-                await keytar?.setPassword(SERVICE_NAME, account, seal(password, { secret, binding }));
-                sessionPasswords.delete(account);
-            }
-        } catch (error) {
-            console.error('Keeping a vault session-scoped, the persistent seal failed:', error);
+            password = provider.session.open(entry.sealed, secret);
+        } catch {
+            // Key material that no longer opens the copy (Hello was reset) never
+            // will, so it goes and the next password unlock re-arms
+            sessionPasswords.delete(account);
+            return { success: false, retry: true, error: masterPasswordNeededMessage(provider) };
         }
+
+        if (!getBiometricsConfig().requirePasswordAfterRestart) {
+            try {
+                const seal = provider.persistent.sealer();
+                if (seal) {
+                    await keytar?.setPassword(SERVICE_NAME, account, seal(password, { secret, binding }));
+                    sessionPasswords.delete(account);
+                }
+            } catch (error) {
+                console.error('Keeping a vault session-scoped, the persistent seal failed:', error);
+            }
+        }
+        return { success: true, password };
+    } finally {
+        secret.fill(0);
     }
-    return { success: true, password };
 }
 
-async function releasePersistent(provider: QuickUnlockProvider, target: UnlockTarget, stored: string, pin?: string): Promise<UnlockResult> {
+async function releasePersistent(provider: QuickUnlockProvider, target: UnlockTarget, stored: string, pin?: Buffer): Promise<UnlockResult> {
     const open = provider.persistent.opener();
     if (!open) {
         await keytar?.deletePassword(SERVICE_NAME, target.account);
@@ -470,6 +486,8 @@ async function releasePersistent(provider: QuickUnlockProvider, target: UnlockTa
         // was reset); the blob is unrecoverable
         await keytar?.deletePassword(SERVICE_NAME, target.account);
         return { success: false, error: STALE_BLOB };
+    } finally {
+        secret.fill(0);
     }
 }
 
@@ -477,7 +495,8 @@ async function releasePersistent(provider: QuickUnlockProvider, target: UnlockTa
 // failed (cancelled prompt, unrecognised finger). Without it the caller cannot
 // tell that apart from credentials that can never be opened again, and tearing
 // the user's biometric setup down every time they dismiss a prompt is wrong
-export async function getBiometricPassword(dbPath: string, pin?: string): Promise<UnlockResult> {
+// The caller owns `pin` and wipes it once this settles
+export async function getBiometricPassword(dbPath: string, pin?: Buffer): Promise<UnlockResult> {
     try {
         if (!await isBiometricsAvailable()) {
             return { success: false, error: UNAVAILABLE };

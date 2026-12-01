@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { readFileSync } from 'fs';
+import { join } from 'path';
 
 // The IPC layer is where renderer input crosses into the main process, so
 // what matters here is the wiring: which channels are gated behind a path
@@ -39,6 +41,8 @@ vi.mock('../electron/src/window', () => ({
     unregisterWindow: vi.fn(),
     focusWindow: vi.fn(),
     setUnsavedChanges: vi.fn(),
+    getVaultWindows: vi.fn(() => []),
+    recycleRenderer: vi.fn(),
 }));
 
 vi.mock('../electron/src/crypto', () => ({
@@ -83,6 +87,9 @@ vi.mock('../electron/src/biometrics', () => ({
     getPinLockoutPolicy: vi.fn(),
     setAllowUnprotectedTpm: vi.fn(),
     revokeTpmAccess: vi.fn(),
+    beginTpmLockout: vi.fn(),
+    cancelTpmLockout: vi.fn(),
+    applyTpmLockout: vi.fn(),
 }));
 
 vi.mock('../electron/src/hibp', () => ({
@@ -187,6 +194,8 @@ function deferred<T>() {
 
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 
+const utf8 = (text: string) => new TextEncoder().encode(text);
+
 beforeEach(() => {
     vi.clearAllMocks();
     isPathGranted.mockReturnValue(false);
@@ -253,7 +262,7 @@ describe('path grant gating', () => {
         },
         {
             channel: 'enable-biometrics',
-            args: ['/vault.kdbx', 'hunter2'],
+            args: ['/vault.kdbx', utf8('hunter2')],
             denied: { success: false, error: 'Unknown database path' },
             target: () => vi.mocked(biometrics.enableBiometrics),
         },
@@ -285,36 +294,73 @@ describe('path grant gating', () => {
         expect(target().mock.calls[0][0]).toBe(args[0]);
     });
 
-    it('enable-biometrics forwards a known method and a PIN', async () => {
+    it('enable-biometrics forwards a known method and a PIN, then wipes both', async () => {
         isPathGranted.mockReturnValue(true);
-        vi.mocked(biometrics.enableBiometrics).mockClear().mockResolvedValue({ success: true });
-        await invoke('enable-biometrics', '/vault.kdbx', 'hunter2', { method: 'pin', pin: '482915' });
-        expect(biometrics.enableBiometrics).toHaveBeenCalledWith('/vault.kdbx', 'hunter2', { method: 'pin', pin: '482915' });
+        let seen = { password: '', method: '', pin: '' };
+        vi.mocked(biometrics.enableBiometrics).mockClear().mockImplementation(async (_path, password, options) => {
+            seen = { password: Buffer.from(password).toString(), method: options?.method ?? '', pin: options?.pin?.toString() ?? '' };
+            return { success: true };
+        });
+        const password = utf8('hunter2');
+        const pin = utf8('482915');
+        await invoke('enable-biometrics', '/vault.kdbx', password, { method: 'pin', pin });
+        expect(seen).toEqual({ password: 'hunter2', method: 'pin', pin: '482915' });
+        expect(password.every(byte => byte === 0)).toBe(true);
+        expect(pin.every(byte => byte === 0)).toBe(true);
+    });
+
+    it('enable-biometrics refuses a password that is not bytes', async () => {
+        isPathGranted.mockReturnValue(true);
+        vi.mocked(biometrics.enableBiometrics).mockClear();
+        for (const bad of ['hunter2', 7, null, {}]) {
+            expect(await invoke('enable-biometrics', '/vault.kdbx', bad))
+                .toEqual({ success: false, error: 'Invalid password' });
+        }
+        expect(biometrics.enableBiometrics).not.toHaveBeenCalled();
     });
 
     it.each([
         ['an unknown method', { method: 'face-id' }],
-        ['a non-string PIN', { method: 'pin', pin: 482915 }],
-        ['an oversized PIN', { method: 'pin', pin: '1'.repeat(65) }],
+        ['a PIN as a number', { method: 'pin', pin: 482915 }],
+        ['a PIN as a string', { method: 'pin', pin: '482915' }],
+        ['an oversized PIN', { method: 'pin', pin: utf8('1'.repeat(65)) }],
         ['a non-object', 'pin'],
     ])('enable-biometrics refuses %s', async (_label, options) => {
         isPathGranted.mockReturnValue(true);
         vi.mocked(biometrics.enableBiometrics).mockClear();
-        expect(await invoke('enable-biometrics', '/vault.kdbx', 'hunter2', options))
+        expect(await invoke('enable-biometrics', '/vault.kdbx', utf8('hunter2'), options))
             .toEqual({ success: false, error: 'Invalid unlock options' });
         expect(biometrics.enableBiometrics).not.toHaveBeenCalled();
     });
 
-    it('get-biometric-password forwards a PIN and refuses a non-string one', async () => {
+    it('get-biometric-password forwards a PIN as bytes, wipes it, and refuses any other shape', async () => {
         isPathGranted.mockReturnValue(true);
-        vi.mocked(biometrics.getBiometricPassword).mockClear().mockResolvedValue({ success: true, password: 'x' });
-        await invoke('get-biometric-password', '/vault.kdbx', '482915');
-        expect(biometrics.getBiometricPassword).toHaveBeenCalledWith('/vault.kdbx', '482915');
+        let seenPin = '';
+        vi.mocked(biometrics.getBiometricPassword).mockClear().mockImplementation(async (_path, pin) => {
+            seenPin = pin?.toString() ?? '';
+            return { success: true, password: Buffer.from('x') };
+        });
+        const pin = utf8('482915');
+        await invoke('get-biometric-password', '/vault.kdbx', pin);
+        expect(seenPin).toBe('482915');
+        expect(pin.every(byte => byte === 0)).toBe(true);
 
         vi.mocked(biometrics.getBiometricPassword).mockClear();
-        expect(await invoke('get-biometric-password', '/vault.kdbx', { pin: '482915' }))
-            .toEqual({ success: false, error: 'Invalid PIN' });
+        for (const bad of ['482915', { pin: '482915' }, 482915, utf8('1'.repeat(65))]) {
+            expect(await invoke('get-biometric-password', '/vault.kdbx', bad))
+                .toEqual({ success: false, error: 'Invalid PIN' });
+        }
         expect(biometrics.getBiometricPassword).not.toHaveBeenCalled();
+    });
+
+    it('get-biometric-password hands the password back intact and wipes it on the next turn', async () => {
+        isPathGranted.mockReturnValue(true);
+        const password = Buffer.from('hunter2');
+        vi.mocked(biometrics.getBiometricPassword).mockClear().mockResolvedValue({ success: true, password });
+        const sent = await invoke('get-biometric-password', '/vault.kdbx').then((result: any) => result.password.toString());
+        expect(sent).toBe('hunter2');
+        await flush();
+        expect(password.every(byte => byte === 0)).toBe(true);
     });
 
     // Read and write grants are separate capabilities: a key file is granted
@@ -363,6 +409,87 @@ describe('renderer-log-error', () => {
     it('passes a short message through unchanged', () => {
         emit('renderer exploded');
         expect(log()).toHaveBeenCalledWith('renderer exploded');
+    });
+});
+
+describe('SSH key files', () => {
+    const fixture = (name: string) => new Uint8Array(readFileSync(join(__dirname, 'fixtures', 'ssh', name)));
+
+    it('reads the key, then wipes the file and the passphrase it was sent', async () => {
+        const data = fixture('ed25519_enc');
+        const passphrase = utf8('correct horse');
+        const result = await invoke('ssh-agent-inspect-key', data, passphrase);
+        expect(result).toMatchObject({ success: true, type: 'ssh-ed25519', encrypted: true });
+        expect(result.passphraseError).toBeUndefined();
+        expect(data.every(byte => byte === 0)).toBe(true);
+        expect(passphrase.every(byte => byte === 0)).toBe(true);
+    });
+
+    it('takes a passphrase sent as a string for none', async () => {
+        const result = await invoke('ssh-agent-inspect-key', fixture('ed25519_enc'), 'correct horse');
+        expect(result).toMatchObject({ success: true, passphraseError: 'This key needs a passphrase' });
+    });
+});
+
+describe('TPM recovery password', () => {
+    it('hands the password to show back intact and wipes it on the next turn', async () => {
+        fromWebContents.mockReturnValue({ id: 1 });
+        const password = Buffer.from('abcd-efgh-jkmn-pqrs');
+        vi.mocked(biometrics.beginTpmLockout).mockResolvedValueOnce({ success: true, password });
+        const shown = await invoke('tpm-begin-lockout', false).then((result: any) => result.password.toString());
+        expect(shown).toBe('abcd-efgh-jkmn-pqrs');
+        await flush();
+        expect(password.every(byte => byte === 0)).toBe(true);
+    });
+
+    it('takes the typed password only as bytes and wipes it', async () => {
+        fromWebContents.mockReturnValue({ id: 1 });
+        let seen = '';
+        vi.mocked(biometrics.applyTpmLockout).mockClear().mockImplementation(async (typed) => {
+            seen = Buffer.from(typed).toString();
+            return { success: true };
+        });
+        const typed = utf8('abcd-efgh-jkmn-pqrs');
+        expect(await invoke('tpm-apply-lockout', typed)).toEqual({ success: true });
+        expect(seen).toBe('abcd-efgh-jkmn-pqrs');
+        expect(typed.every(byte => byte === 0)).toBe(true);
+
+        vi.mocked(biometrics.applyTpmLockout).mockClear();
+        for (const bad of ['abcd-efgh-jkmn-pqrs', 7, utf8('a'.repeat(65))]) {
+            expect(await invoke('tpm-apply-lockout', bad)).toEqual({ success: false, error: 'Invalid password' });
+        }
+        expect(biometrics.applyTpmLockout).not.toHaveBeenCalled();
+    });
+});
+
+describe('recycle-renderer', () => {
+    const getVaultWindows = vi.mocked(windowMod.getVaultWindows);
+    const recycleRenderer = vi.mocked(windowMod.recycleRenderer);
+
+    it('recycles a window with no vault, after replying', async () => {
+        const mine = { id: 1 };
+        fromWebContents.mockReturnValue(mine);
+        getVaultWindows.mockReturnValue([]);
+        expect(await invoke('recycle-renderer')).toBe(true);
+        expect(recycleRenderer).not.toHaveBeenCalled();
+        await flush();
+        expect(recycleRenderer).toHaveBeenCalledWith(mine);
+    });
+
+    it('never recycles a window main has a vault registered to', async () => {
+        const mine = { id: 1 };
+        fromWebContents.mockReturnValue(mine);
+        getVaultWindows.mockReturnValue([mine] as never);
+        expect(await invoke('recycle-renderer')).toBe(false);
+        await flush();
+        expect(recycleRenderer).not.toHaveBeenCalled();
+    });
+
+    it('does nothing without a sender window', async () => {
+        fromWebContents.mockReturnValue(null);
+        expect(await invoke('recycle-renderer')).toBe(false);
+        await flush();
+        expect(recycleRenderer).not.toHaveBeenCalled();
     });
 });
 

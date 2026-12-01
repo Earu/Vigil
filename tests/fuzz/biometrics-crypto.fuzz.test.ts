@@ -18,7 +18,13 @@ import { settings, anyText, bytes } from './fuzz';
 // wrong key or for a blob nobody sealed
 
 const key32 = () => fc.uint8Array({ minLength: 32, maxLength: 32 }).map(b => Buffer.from(b));
-const password = () => fc.oneof(fc.string(), fc.string({ unit: 'binary' }), fc.string({ minLength: 200, maxLength: 400 }));
+const utf8 = (text: string) => new TextEncoder().encode(text);
+const password = () => fc.oneof(
+    fc.string().map(utf8),
+    fc.string({ unit: 'binary' }).map(utf8),
+    fc.string({ minLength: 200, maxLength: 400 }).map(utf8),
+    bytes(400),
+);
 
 describe('biometric sealing under fuzz', () => {
     it('v4 round-trips any password under its own key and refuses every other key', () => {
@@ -27,7 +33,7 @@ describe('biometric sealing under fuzz', () => {
             const challenge = makeChallenge();
             const blob = sealPasswordV4(secret, challenge, key);
             expect(challengeFromV4Blob(blob).equals(challenge)).toBe(true);
-            expect(openPasswordV4(blob, key)).toBe(secret);
+            expect(openPasswordV4(blob, key).equals(secret)).toBe(true);
             expect(() => openPasswordV4(blob, other)).toThrow();
         }), settings());
     });
@@ -36,7 +42,7 @@ describe('biometric sealing under fuzz', () => {
         fc.assert(fc.property(password(), key32(), key32(), (secret, key, other) => {
             fc.pre(!key.equals(other));
             const blob = sealWithKeychainKey(secret, key);
-            expect(openWithKeychainKey(blob, key)).toBe(secret);
+            expect(openWithKeychainKey(blob, key).equals(secret)).toBe(true);
             expect(() => openWithKeychainKey(blob, other)).toThrow();
         }), settings());
     });
@@ -59,7 +65,7 @@ describe('biometric sealing under fuzz', () => {
         // it is bound by being the input to the key derivation instead, so a
         // changed challenge produces a different key, covered above
         const key = randomBytes(32);
-        const sealed = Buffer.from(sealPasswordV4('correct horse', makeChallenge(), key).slice(3), 'base64');
+        const sealed = Buffer.from(sealPasswordV4(utf8('correct horse'), makeChallenge(), key).slice(3), 'base64');
         fc.assert(fc.property(fc.integer({ min: 32, max: sealed.length - 1 }), fc.integer({ min: 1, max: 255 }), (index, delta) => {
             const tampered = Buffer.from(sealed);
             tampered[index] = (tampered[index] + delta) & 0xff;
@@ -74,7 +80,7 @@ describe('biometric sealing under fuzz', () => {
             const a = deriveKeyWithEntropy(sig, entropyA);
             const b = deriveKeyWithEntropy(sig, entropyB);
             expect(a.equals(b)).toBe(false);
-            const blob = sealPasswordV4('secret', makeChallenge(), a);
+            const blob = sealPasswordV4(utf8('secret'), makeChallenge(), a);
             expect(() => openPasswordV4(blob, b)).toThrow();
         }), settings());
     });

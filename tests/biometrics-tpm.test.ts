@@ -9,13 +9,14 @@ const state = vi.hoisted(() => ({
     tpm: {
         loaded: true,
         probe: { ok: true } as { ok: true } | { ok: false; code: string; status: number },
-        objects: new Map<string, { name: string; data: Buffer; pin: string; forged?: boolean }>(),
+        objects: new Map<string, { name: string; data: Buffer; pin: Buffer; forged?: boolean }>(),
         nextId: 0,
         failures: 0,
         lockoutAt: 32,
         failWith: null as { code: string; status: number } | null,
         lockout: { ok: true, lockoutAuthSet: true, maxTries: 32, recoveryInterval: 7200, lockoutRecovery: 86400 } as Record<string, unknown>,
         setLockoutCalls: [] as { auth: string; limits: { maxTries: number; recoveryInterval: number; lockoutRecovery: number } | null }[],
+        lastAuth: null as Buffer | null,
         setLockoutFails: false,
     },
     pkexec: {
@@ -68,18 +69,18 @@ vi.mock('../electron/native/touchid', () => ({
 vi.mock('../electron/native/tpm', () => ({
     isLoaded: () => state.tpm.loaded,
     probe: () => state.tpm.probe,
-    seal: async (name: string, data: Buffer, pin: string) => {
+    seal: async (name: string, data: Buffer, pin: Buffer) => {
         const id = `object-${state.tpm.nextId++}`;
-        state.tpm.objects.set(id, { name, data: Buffer.from(data), pin });
+        state.tpm.objects.set(id, { name, data: Buffer.from(data), pin: Buffer.from(pin) });
         return { ok: true, sealed: Buffer.from(id) };
     },
-    unseal: async (name: string, pin: string, sealed: Buffer) => {
+    unseal: async (name: string, pin: Buffer, sealed: Buffer) => {
         if (state.tpm.failures >= state.tpm.lockoutAt) return { ok: false, code: 'locked-out', status: 0x921 };
         const object = state.tpm.objects.get(sealed.toString());
         if (!object || object.name !== name) return { ok: false, code: 'not-found', status: 0x80090016 };
         if (object.forged) return { ok: false, code: 'tampered', status: 0xfffffffd };
         if (state.tpm.failWith) return { ok: false, ...state.tpm.failWith };
-        if (object.pin !== pin) {
+        if (!object.pin.equals(pin)) {
             state.tpm.failures++;
             return { ok: false, code: 'wrong-pin', status: 0x98e };
         }
@@ -92,6 +93,7 @@ vi.mock('../electron/native/tpm', () => ({
     lockout: async () => state.tpm.lockout.ok ? { ...state.tpm.lockout, failures: state.tpm.failures } : state.tpm.lockout,
     setLockout: async (auth: Buffer, limits: { maxTries: number; recoveryInterval: number; lockoutRecovery: number } | null) => {
         state.tpm.setLockoutCalls.push({ auth: auth.toString(), limits: limits ?? null });
+        state.tpm.lastAuth = auth;
         if (state.tpm.setLockoutFails) return { ok: false, code: 'error', status: 0x101 };
         state.tpm.lockout = { ...state.tpm.lockout, ...limits, lockoutAuthSet: true };
         return { ok: true, data: Buffer.alloc(0) };
@@ -134,11 +136,19 @@ state.pkexec.rule = RULE;
 const bio = await import('../electron/src/biometrics');
 const { resetTpmForTests } = await import('../electron/src/biometrics-pin-tpm');
 
+// The password crosses as UTF-8 bytes both ways; the release is read back
+// as text for the assertions
+const utf8 = (text: string) => new TextEncoder().encode(text);
+async function release(dbPath: string, pin?: string) {
+    const result = await bio.getBiometricPassword(dbPath, pin === undefined ? undefined : Buffer.from(pin));
+    return result.password ? { ...result, password: result.password.toString('utf8') } : result;
+}
+
 const DB = '/home/someone/vault.kdbx';
 const ACCOUNT = `${DB}_${SALT}`;
 const PIN = '482915';
 const pinDir = () => path.join(state.userData, 'pin');
-const enablePin = (pin = PIN) => bio.enableBiometrics(DB, 'hunter2', { method: 'pin', pin });
+const enablePin = (pin = PIN) => bio.enableBiometrics(DB, utf8('hunter2'), { method: 'pin', pin: Buffer.from(pin) });
 const restart = () => bio.resetForTests();
 
 beforeEach(() => {
@@ -186,7 +196,7 @@ describe('PIN unlock on Linux', () => {
         expect(await bio.getBiometricsInfo()).toMatchObject({ available: true, methods: ['pin'] });
         expect(await enablePin()).toEqual({ success: true });
         expect(state.keytar.get(ACCOUNT)).toBe('pin1-session:');
-        expect(await bio.getBiometricPassword(DB, PIN)).toEqual({ success: true, password: 'hunter2' });
+        expect(await release(DB, PIN)).toEqual({ success: true, password: 'hunter2' });
     });
 
     it('keeps its state owner-only and free of the PIN and password', async () => {
@@ -203,9 +213,9 @@ describe('PIN unlock on Linux', () => {
 
     it('counts wrong PINs and turns off after five', async () => {
         await enablePin();
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
-        for (let i = 0; i < 3; i++) await bio.getBiometricPassword(DB, '000000');
-        const lockedOut = await bio.getBiometricPassword(DB, '000000');
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
+        for (let i = 0; i < 3; i++) await release(DB, '000000');
+        const lockedOut = await release(DB, '000000');
         expect(lockedOut.retry).toBeFalsy();
         expect(lockedOut.error).toMatch(/Too many incorrect PINs/);
         expect(state.keytar.has(ACCOUNT)).toBe(false);
@@ -216,20 +226,20 @@ describe('PIN unlock on Linux', () => {
     it('a TPM lockout keeps the setup and spends none of the PIN attempts', async () => {
         await enablePin();
         state.tpm.lockoutAt = 0;
-        const refused = await bio.getBiometricPassword(DB, PIN);
+        const refused = await release(DB, PIN);
         expect(refused).toMatchObject({ success: false, retry: true });
         expect(refused.error).toMatch(/TPM is refusing attempts/);
 
         state.tpm.lockoutAt = 32;
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
+        expect((await release(DB, PIN)).password).toBe('hunter2');
     });
 
     it('counts a failure it does not recognise, since it may be a wrong PIN', async () => {
         await enablePin();
         state.tpm.failWith = { code: 'error', status: 0x80090010 };
-        for (let i = 0; i < 4; i++) expect((await bio.getBiometricPassword(DB, '000000')).retry).toBe(true);
-        const lockedOut = await bio.getBiometricPassword(DB, '000000');
+        for (let i = 0; i < 4; i++) expect((await release(DB, '000000')).retry).toBe(true);
+        const lockedOut = await release(DB, '000000');
         expect(lockedOut.retry).toBeFalsy();
         expect(lockedOut.error).toMatch(/Too many incorrect PINs/);
         expect(state.keytar.has(ACCOUNT)).toBe(false);
@@ -238,18 +248,18 @@ describe('PIN unlock on Linux', () => {
     it('an unreachable TPM spends none of the PIN attempts', async () => {
         await enablePin();
         state.tpm.failWith = { code: 'unavailable', status: 0x8028400f };
-        for (let i = 0; i < 6; i++) expect((await bio.getBiometricPassword(DB, PIN)).retry).toBe(true);
+        for (let i = 0; i < 6; i++) expect((await release(DB, PIN)).retry).toBe(true);
         state.tpm.failWith = null;
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN, 4 attempts left');
+        expect((await release(DB, PIN)).password).toBe('hunter2');
     });
 
     it('re-arms after a restart from the master password alone', async () => {
         await enablePin();
         restart();
         expect(await bio.hasBiometricsEnabled(DB)).toMatchObject({ enabled: true, armed: false, method: 'pin' });
-        expect(await bio.enableBiometrics(DB, 'hunter2')).toEqual({ success: true });
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect(await bio.enableBiometrics(DB, utf8('hunter2'))).toEqual({ success: true });
+        expect((await release(DB, PIN)).password).toBe('hunter2');
     });
 
     it('persists when the restart lock is off', async () => {
@@ -257,7 +267,7 @@ describe('PIN unlock on Linux', () => {
         await enablePin();
         expect(state.keytar.get(ACCOUNT)).toMatch(/^pin1:/);
         restart();
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect((await release(DB, PIN)).password).toBe('hunter2');
     });
 
     it('retiring a persistent blob leaves an old copy of it unopenable', async () => {
@@ -271,7 +281,7 @@ describe('PIN unlock on Linux', () => {
 
         await bio.setBiometricsConfig({ requirePasswordAfterRestart: false });
         state.keytar.set(ACCOUNT, copy);
-        const result = await bio.getBiometricPassword(DB, PIN);
+        const result = await release(DB, PIN);
         expect(result.success).toBe(false);
         expect(result.password).toBeUndefined();
     });
@@ -281,8 +291,8 @@ describe('PIN unlock on Linux', () => {
         await enablePin();
         await bio.setBiometricsConfig({ requirePasswordAfterRestart: true });
         restart();
-        expect(await bio.enableBiometrics(DB, 'hunter2')).toEqual({ success: true });
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect(await bio.enableBiometrics(DB, utf8('hunter2'))).toEqual({ success: true });
+        expect((await release(DB, PIN)).password).toBe('hunter2');
     });
 
     it('treats state without an epoch as malformed', async () => {
@@ -292,7 +302,7 @@ describe('PIN unlock on Linux', () => {
         const { epoch: _epoch, ...withoutEpoch } = JSON.parse(fs.readFileSync(full, 'utf8'));
         fs.writeFileSync(full, JSON.stringify(withoutEpoch));
         restart();
-        expect((await bio.enableBiometrics(DB, 'hunter2')).error).toBe('Could not read the PIN setup');
+        expect((await bio.enableBiometrics(DB, utf8('hunter2'))).error).toBe('Could not read the PIN setup');
     });
 
     it('a re-arm without the PIN never writes a persistent blob, even with the restart lock off', async () => {
@@ -300,9 +310,9 @@ describe('PIN unlock on Linux', () => {
         await enablePin();
         state.keytar.set(ACCOUNT, 'pin1-session:');
         restart();
-        expect(await bio.enableBiometrics(DB, 'hunter2')).toEqual({ success: true });
+        expect(await bio.enableBiometrics(DB, utf8('hunter2'))).toEqual({ success: true });
         expect(state.keytar.get(ACCOUNT)).toBe('pin1-session:');
-        expect((await bio.getBiometricPassword(DB, PIN)).password).toBe('hunter2');
+        expect((await release(DB, PIN)).password).toBe('hunter2');
         expect(state.keytar.get(ACCOUNT)).toMatch(/^pin1:/);
     });
 
@@ -318,10 +328,10 @@ describe('PIN unlock on Linux', () => {
         state.keytar.set(ACCOUNT, 'pin1-session:');
         restart();
 
-        expect(await bio.enableBiometrics(DB, 'hunter2')).toEqual({ success: true });
+        expect(await bio.enableBiometrics(DB, utf8('hunter2'))).toEqual({ success: true });
         expect(state.keytar.get(ACCOUNT)).toBe('pin1-session:');
 
-        const result = await bio.getBiometricPassword(DB, PIN);
+        const result = await release(DB, PIN);
         expect(result.success).toBe(false);
         expect(result.retry).toBeFalsy();
         expect(result.error).toMatch(/modified outside Vigil/);
@@ -333,7 +343,7 @@ describe('PIN unlock on Linux', () => {
     it('a sealed object the TPM no longer opens takes the enrollment with it', async () => {
         await enablePin();
         state.tpm.objects.clear();
-        const result = await bio.getBiometricPassword(DB, PIN);
+        const result = await release(DB, PIN);
         expect(result.retry).toBeFalsy();
         expect(result.error).toMatch(/reset/);
         expect(state.keytar.has(ACCOUNT)).toBe(false);
@@ -410,7 +420,7 @@ describe('PIN unlock on Linux without TPM lockout protection', () => {
         await enablePin();
         restart();
         unprotected();
-        expect((await bio.enableBiometrics(DB, 'hunter2')).error).toMatch(/wrong PIN guesses/);
+        expect((await bio.enableBiometrics(DB, utf8('hunter2'))).error).toMatch(/wrong PIN guesses/);
     });
 
     it('with the opt-out, takes only a PIN of at least 10 digits', async () => {
@@ -424,7 +434,7 @@ describe('PIN unlock on Linux without TPM lockout protection', () => {
         expect(state.tpm.objects.size).toBe(0);
 
         expect(await enablePin(LONG_PIN)).toEqual({ success: true });
-        expect((await bio.getBiometricPassword(DB, LONG_PIN)).password).toBe('hunter2');
+        expect((await release(DB, LONG_PIN)).password).toBe('hunter2');
     });
 
     it('keeps the opt-out across restarts until it is turned off', async () => {
@@ -451,11 +461,13 @@ describe('TPM setup on Linux', () => {
     const unprotected = (settings: Record<string, unknown> = {}) => {
         state.tpm.lockout = { ok: true, lockoutAuthSet: false, maxTries: 32, recoveryInterval: 7200, lockoutRecovery: 86400, ...settings };
     };
+    // The password crosses as bytes both ways
     const begin = async (acceptLimits = false) => {
         const result = await bio.beginTpmLockout(acceptLimits);
         if (!result.success) throw new Error(result.error);
-        return result.password;
+        return result.password.toString();
     };
+    const apply = (typed: string) => bio.applyTpmLockout(Buffer.from(typed));
 
     it('needs nothing on a protected TPM, and nothing off Linux', async () => {
         expect(await bio.getTpmSetupStep()).toBeNull();
@@ -568,10 +580,10 @@ describe('TPM setup on Linux', () => {
         const password = await begin();
         expect(password).toMatch(/^[0-9a-hjkmnp-tv-z]{4}(-[0-9a-hjkmnp-tv-z]{4}){3}$/);
 
-        expect(await bio.applyTpmLockout('wrong-password')).toMatchObject({ success: false, mismatch: true });
+        expect(await apply('wrong-password')).toMatchObject({ success: false, mismatch: true });
         expect(state.tpm.setLockoutCalls).toHaveLength(0);
 
-        expect(await bio.applyTpmLockout(`  ${password.toUpperCase()} `)).toEqual({ success: true });
+        expect(await apply(`  ${password.toUpperCase()} `)).toEqual({ success: true });
         expect(state.tpm.setLockoutCalls).toEqual([{ auth: password, limits: null }]);
         expect(await bio.getTpmSetupStep()).toBeNull();
         expect(await bio.getPinLockoutPolicy()).toMatchObject({ protected: true });
@@ -586,7 +598,7 @@ describe('TPM setup on Linux', () => {
     it('keeps limits that are as strict or stricter, and only sets the password', async () => {
         unprotected({ maxTries: 3, recoveryInterval: 1000, lockoutRecovery: 1000 });
         expect(await bio.getTpmLockoutPlan()).toEqual({ success: true, change: null });
-        await bio.applyTpmLockout(await begin());
+        await apply(await begin());
         expect(state.tpm.setLockoutCalls[0].limits).toBeNull();
         expect(state.tpm.lockout).toMatchObject({ lockoutAuthSet: true, maxTries: 3, recoveryInterval: 1000, lockoutRecovery: 1000 });
     });
@@ -603,7 +615,7 @@ describe('TPM setup on Linux', () => {
         expect(await bio.getTpmLockoutPlan()).toEqual({ success: true, change });
         expect(await bio.beginTpmLockout(false)).toMatchObject({ success: false });
 
-        expect(await bio.applyTpmLockout(await begin(true))).toEqual({ success: true });
+        expect(await apply(await begin(true))).toEqual({ success: true });
         expect(state.tpm.setLockoutCalls[0].limits).toEqual({ ...limits, lockoutRecovery: 1000 });
     });
 
@@ -611,7 +623,7 @@ describe('TPM setup on Linux', () => {
         unprotected({ maxTries: 1000 });
         const password = await begin(true);
         unprotected({ maxTries: 2000 });
-        expect(await bio.applyTpmLockout(password)).toMatchObject({ success: false });
+        expect(await apply(password)).toMatchObject({ success: false });
         expect(state.tpm.setLockoutCalls).toHaveLength(0);
     });
 
@@ -635,20 +647,31 @@ describe('TPM setup on Linux', () => {
     it('counts the TPM tries left when there are fewer than Vigil allows', async () => {
         state.tpm.lockout = { ...state.tpm.lockout, maxTries: 3 };
         await enablePin();
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN, 2 attempts left');
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN, 1 attempt left');
-        expect((await bio.getBiometricPassword(DB, '000000')).error).toBe('Incorrect PIN. Too many incorrect PINs, the TPM is refusing attempts for now. Try again later');
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN, 2 attempts left');
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN, 1 attempt left');
+        expect((await release(DB, '000000')).error).toBe('Incorrect PIN. Too many incorrect PINs, the TPM is refusing attempts for now. Try again later');
+    });
+
+    it('wipes the recovery password once it is set, and hands out a copy to show', async () => {
+        unprotected();
+        const result = await bio.beginTpmLockout(false);
+        if (!result.success) throw new Error(result.error);
+        const shown = result.password.toString();
+        result.password.fill(0);
+        expect(await apply(shown)).toEqual({ success: true });
+        expect(state.tpm.setLockoutCalls[0].auth).toBe(shown);
+        expect(state.tpm.lastAuth?.every(byte => byte === 0)).toBe(true);
     });
 
     it('needs a fresh start after a cancel or a finished setup', async () => {
         unprotected();
         const password = await begin();
         bio.cancelTpmLockout();
-        expect(await bio.applyTpmLockout(password)).toMatchObject({ success: false, error: 'Start the setup again' });
+        expect(await apply(password)).toMatchObject({ success: false, error: 'Start the setup again' });
 
         const next = await begin();
-        await bio.applyTpmLockout(next);
-        expect(await bio.applyTpmLockout(next)).toMatchObject({ success: false, error: 'Start the setup again' });
+        await apply(next);
+        expect(await apply(next)).toMatchObject({ success: false, error: 'Start the setup again' });
         expect(state.tpm.setLockoutCalls).toHaveLength(1);
     });
 
@@ -659,14 +682,14 @@ describe('TPM setup on Linux', () => {
         unprotected();
         const password = await begin();
         state.tpm.lockout = { ok: true, lockoutAuthSet: true, maxTries: 1000, recoveryInterval: 7200 };
-        expect(await bio.applyTpmLockout(password)).toMatchObject({ success: false });
+        expect(await apply(password)).toMatchObject({ success: false });
         expect(state.tpm.setLockoutCalls).toHaveLength(0);
     });
 
     it('reports a TPM that refuses the change', async () => {
         unprotected();
         state.tpm.setLockoutFails = true;
-        expect(await bio.applyTpmLockout(await begin())).toMatchObject({ success: false, error: 'Vigil could not set the recovery password' });
+        expect(await apply(await begin())).toMatchObject({ success: false, error: 'Vigil could not set the recovery password' });
         expect(await bio.getTpmSetupStep()).toBe('lockout');
     });
 });
@@ -700,14 +723,14 @@ describe('PIN unlock on Windows', () => {
     });
 
     it('switching from Hello to PIN drops the Hello key, and the PIN unlocks', async () => {
-        expect(await bio.enableBiometrics(DB, 'hunter2')).toEqual({ success: true });
+        expect(await bio.enableBiometrics(DB, utf8('hunter2'))).toEqual({ success: true });
         expect(state.keytar.get(ACCOUNT)).toBe('v4-session:');
 
         expect(await enablePin()).toEqual({ success: true });
         expect(state.hello.deleted).toBe(1);
         expect(state.keytar.get(ACCOUNT)).toBe('pin1-session:');
         expect([...state.tpm.objects.values()][0].name).toMatch(/^Vigil PIN [0-9a-f]{32}$/);
-        expect(await bio.getBiometricPassword(DB, PIN)).toEqual({ success: true, password: 'hunter2' });
+        expect(await release(DB, PIN)).toEqual({ success: true, password: 'hunter2' });
     });
 
     it('a key encrypted to the TPM key by someone else is refused and never seals a password', async () => {
@@ -721,7 +744,7 @@ describe('PIN unlock on Windows', () => {
         state.tpm.objects.set('forged', {
             name: original.name,
             data: attacker.privateKey.export({ format: 'der', type: 'pkcs8' }),
-            pin: PIN,
+            pin: Buffer.from(PIN),
             forged: true,
         });
         tampered.sealed = Buffer.from('forged').toString('base64');
@@ -730,8 +753,8 @@ describe('PIN unlock on Windows', () => {
         state.keytar.set(ACCOUNT, 'pin1-session:');
         restart();
 
-        expect(await bio.enableBiometrics(DB, 'hunter2')).toEqual({ success: true });
-        const result = await bio.getBiometricPassword(DB, PIN);
+        expect(await bio.enableBiometrics(DB, utf8('hunter2'))).toEqual({ success: true });
+        const result = await release(DB, PIN);
         expect(result.success).toBe(false);
         expect(result.retry).toBeFalsy();
         expect(result.error).toMatch(/modified outside Vigil/);

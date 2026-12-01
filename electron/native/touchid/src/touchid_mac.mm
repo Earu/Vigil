@@ -305,11 +305,6 @@ std::vector<uint8_t> BufferBytes(const Napi::Value& value) {
     return std::vector<uint8_t>(buffer.Data(), buffer.Data() + buffer.Length());
 }
 
-std::vector<uint8_t> StringBytes(const Napi::Value& value) {
-    std::string text = value.As<Napi::String>().Utf8Value();
-    return std::vector<uint8_t>(text.begin(), text.end());
-}
-
 Napi::Value Refuse(Napi::Env env, const char* usage) {
     Napi::TypeError::New(env, usage).ThrowAsJavaScriptException();
     return env.Undefined();
@@ -345,18 +340,18 @@ Napi::Value HasSecret(const Napi::CallbackInfo& info) {
 
 Napi::Value SetPinSecret(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (info.Length() < 3 || !info[0].IsString() || !info[1].IsBuffer() || !info[2].IsString()) {
-        return Refuse(env, "setPinSecret(account: string, data: Buffer, pin: string)");
+    if (info.Length() < 3 || !info[0].IsString() || !info[1].IsBuffer() || !info[2].IsBuffer()) {
+        return Refuse(env, "setPinSecret(account: string, data: Buffer, pin: Buffer)");
     }
-    return Queue(env, Op::Set, Kind::Pin, info[0], BufferBytes(info[1]), std::string(), StringBytes(info[2]));
+    return Queue(env, Op::Set, Kind::Pin, info[0], BufferBytes(info[1]), std::string(), BufferBytes(info[2]));
 }
 
 Napi::Value GetPinSecret(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (info.Length() < 2 || !info[0].IsString() || !info[1].IsString()) {
-        return Refuse(env, "getPinSecret(account: string, pin: string)");
+    if (info.Length() < 2 || !info[0].IsString() || !info[1].IsBuffer()) {
+        return Refuse(env, "getPinSecret(account: string, pin: Buffer)");
     }
-    return Queue(env, Op::Get, Kind::Pin, info[0], {}, std::string(), StringBytes(info[1]));
+    return Queue(env, Op::Get, Kind::Pin, info[0], {}, std::string(), BufferBytes(info[1]));
 }
 
 Napi::Value DeletePinSecret(const Napi::CallbackInfo& info) {

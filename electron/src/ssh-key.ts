@@ -1,4 +1,4 @@
-import { createHash, createDecipheriv, createPrivateKey, KeyObject } from 'crypto';
+import { createHash, createDecipheriv, createPrivateKey, createPublicKey, KeyObject } from 'crypto';
 import { bcryptPbkdf } from './bcrypt-pbkdf';
 
 // Private key files as they arrive from an entry attachment, turned into the
@@ -9,10 +9,18 @@ import { bcryptPbkdf } from './bcrypt-pbkdf';
 //   passphrase. Parsed here by hand, since Node's crypto does not read it.
 //
 //   PEM (PKCS#1, SEC1, PKCS#8, encrypted or not): handed to Node's crypto,
-//   which reads every one of them, and rebuilt from the JWK export.
+//   which reads every one of them; the private values come back out of a DER
+//   export.
 //
 // The result carries the public blob (what the agent lists and what removal
 // names), the private parts (what add-identity sends), and the comment.
+//
+// The file, the passphrase and every private value stay bytes throughout and
+// are wiped once used: a string cannot be, and this runs in the main process,
+// which can outlive every window (tray). Hence the file is never decoded as
+// text, the base64 is decoded by hand, and no JWK export (whose values are
+// strings) carries anything private. The caller wipes what it passed in and
+// the privateParts it gets back
 
 export type SshKeyErrorCode = 'format' | 'passphrase' | 'unsupported';
 
@@ -57,13 +65,17 @@ export function wireU32(value: number): Buffer {
 }
 
 // An unsigned big-endian integer as an mpint: no leading zero bytes, and a
-// zero byte in front when the high bit is set so it reads as positive
+// zero byte in front when the high bit is set so it reads as positive.
+// Written straight into its output, with no intermediate copy of the value
 export function wireMpint(unsigned: Buffer): Buffer {
     let start = 0;
-    while (start < unsigned.length - 1 && unsigned[start] === 0) start++;
-    const trimmed = unsigned.subarray(start);
-    if (trimmed.length === 1 && trimmed[0] === 0) return wireString(Buffer.alloc(0));
-    return wireString(trimmed[0] & 0x80 ? Buffer.concat([Buffer.from([0]), trimmed]) : trimmed);
+    while (start < unsigned.length && unsigned[start] === 0) start++;
+    const length = unsigned.length - start;
+    const pad = length > 0 && unsigned[start] & 0x80 ? 1 : 0;
+    const out = Buffer.alloc(4 + pad + length);
+    out.writeUInt32BE(pad + length, 0);
+    unsigned.copy(out, 4 + pad, start);
+    return out;
 }
 
 export class WireReader {
@@ -185,15 +197,54 @@ const CIPHERS: Record<string, CipherSpec> = {
 // inspects the key on selection). Same result as the regex: it could only ever
 // match at the first BEGIN, since an END that follows a later one follows that
 // one too
-function pemBody(text: string, label: string): Buffer {
+function pemBody(file: Buffer, label: string): Buffer {
     const begin = `-----BEGIN ${label}-----`;
     const end = `-----END ${label}-----`;
-    const start = text.indexOf(begin);
-    const stop = start === -1 ? -1 : text.indexOf(end, start + begin.length);
+    const start = file.indexOf(begin);
+    const stop = start === -1 ? -1 : file.indexOf(end, start + begin.length);
     if (start === -1 || stop === -1) throw new SshKeyError('Malformed key file', 'format');
-    const base64 = text.slice(start + begin.length, stop).replace(/[^A-Za-z0-9+/=]/g, '');
-    if (!base64) throw new SshKeyError('Malformed key file', 'format');
-    return Buffer.from(base64, 'base64');
+    return decodeBase64(file.subarray(start + begin.length, stop));
+}
+
+function sextet(byte: number): number {
+    if (byte >= 0x41 && byte <= 0x5a) return byte - 0x41;
+    if (byte >= 0x61 && byte <= 0x7a) return byte - 0x61 + 26;
+    if (byte >= 0x30 && byte <= 0x39) return byte - 0x30 + 52;
+    if (byte === 0x2b) return 62;
+    if (byte === 0x2f) return 63;
+    return -1;
+}
+
+// Buffer.from(text, 'base64') without the text: anything outside the
+// alphabet is skipped, decoding stops at the first '=', and a trailing
+// partial group yields what whole bytes it holds, as Node's decoder does
+export function decodeBase64(source: Buffer): Buffer {
+    let count = 0;
+    let anyAlphabet = false;
+    for (const byte of source) {
+        if (byte === 0x3d) {
+            anyAlphabet = true;
+            break;
+        }
+        if (sextet(byte) >= 0) count++;
+    }
+    if (count === 0 && !anyAlphabet) throw new SshKeyError('Malformed key file', 'format');
+    const out = Buffer.alloc(Math.floor(count * 6 / 8));
+    let accumulator = 0;
+    let bits = 0;
+    let at = 0;
+    for (const byte of source) {
+        if (byte === 0x3d) break;
+        const value = sextet(byte);
+        if (value < 0) continue;
+        accumulator = ((accumulator << 6) | value) & 0xffffff;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (at < out.length) out[at++] = (accumulator >> bits) & 0xff;
+        }
+    }
+    return out;
 }
 
 interface OpenSshHeader {
@@ -205,38 +256,46 @@ interface OpenSshHeader {
     tag: Buffer;
 }
 
-function readOpenSshHeader(text: string): OpenSshHeader {
-    const raw = pemBody(text, 'OPENSSH PRIVATE KEY');
-    if (raw.length < OPENSSH_MAGIC.length || !raw.subarray(0, OPENSSH_MAGIC.length).equals(OPENSSH_MAGIC)) {
-        throw new SshKeyError('Malformed OpenSSH key', 'format');
+// The private section is copied out and the decoded file wiped: on an
+// unencrypted key it is the private key in the clear
+function readOpenSshHeader(file: Buffer): OpenSshHeader {
+    const raw = pemBody(file, 'OPENSSH PRIVATE KEY');
+    try {
+        if (raw.length < OPENSSH_MAGIC.length || !raw.subarray(0, OPENSSH_MAGIC.length).equals(OPENSSH_MAGIC)) {
+            throw new SshKeyError('Malformed OpenSSH key', 'format');
+        }
+        const reader = new WireReader(raw, OPENSSH_MAGIC.length);
+        const cipherName = reader.text();
+        const kdfName = reader.text();
+        const kdfOptions = Buffer.from(reader.string());
+        const keyCount = reader.u32();
+        // The format allows several; nothing writes more than one and the agent
+        // takes one at a time
+        if (keyCount !== 1) throw new SshKeyError(`Expected one key in the file, found ${keyCount}`, 'unsupported');
+        const publicBlob = Buffer.from(reader.string());
+        const privateSection = Buffer.from(reader.string());
+        const spec = CIPHERS[cipherName];
+        const tag = spec && spec.tagLength ? Buffer.from(reader.bytes(spec.tagLength)) : Buffer.alloc(0);
+        return { cipherName, kdfName, kdfOptions, publicBlob, privateSection, tag };
+    } finally {
+        raw.fill(0);
     }
-    const reader = new WireReader(raw, OPENSSH_MAGIC.length);
-    const cipherName = reader.text();
-    const kdfName = reader.text();
-    const kdfOptions = reader.string();
-    const keyCount = reader.u32();
-    // The format allows several; nothing writes more than one and the agent
-    // takes one at a time
-    if (keyCount !== 1) throw new SshKeyError(`Expected one key in the file, found ${keyCount}`, 'unsupported');
-    const publicBlob = Buffer.from(reader.string());
-    const privateSection = Buffer.from(reader.string());
-    const spec = CIPHERS[cipherName];
-    const tag = spec && spec.tagLength ? Buffer.from(reader.bytes(spec.tagLength)) : Buffer.alloc(0);
-    return { cipherName, kdfName, kdfOptions, publicBlob, privateSection, tag };
 }
 
 // Async for one reason: bcryptPbkdf hands the event loop back between rounds
 // rather than holding the main process for the whole derivation (see the
 // comment on tick() there). Everything from here up to parsePrivateKey is
 // async to carry that, and nothing else about the parse waits on anything
-async function decryptPrivateSection(header: OpenSshHeader, passphrase: string): Promise<Buffer> {
+// The caller wipes what comes back, which for an unencrypted key is the
+// header's own private section
+async function decryptPrivateSection(header: OpenSshHeader, passphrase: Uint8Array): Promise<Buffer> {
     if (header.cipherName === 'none') return header.privateSection;
     const spec = CIPHERS[header.cipherName];
     if (!spec) {
         throw new SshKeyError(`Unsupported cipher ${header.cipherName}; re-encrypt the key with aes256-ctr`, 'unsupported');
     }
     if (header.kdfName !== 'bcrypt') throw new SshKeyError(`Unsupported KDF ${header.kdfName}`, 'unsupported');
-    if (!passphrase) throw new SshKeyError('This key needs a passphrase', 'passphrase');
+    if (passphrase.length === 0) throw new SshKeyError('This key needs a passphrase', 'passphrase');
 
     const options = new WireReader(header.kdfOptions);
     const salt = options.string();
@@ -247,31 +306,42 @@ async function decryptPrivateSection(header: OpenSshHeader, passphrase: string):
     if (rounds < 1 || rounds > MAX_KDF_ROUNDS) {
         throw new SshKeyError(`Unsupported KDF rounds ${rounds}; re-encrypt the key with -a ${MAX_KDF_ROUNDS} or fewer`, 'unsupported');
     }
-    const derived = await bcryptPbkdf(Buffer.from(passphrase, 'utf8'), salt, spec.keyLength + spec.ivLength, rounds);
+    const derived = await bcryptPbkdf(passphrase, salt, spec.keyLength + spec.ivLength, rounds);
     const key = derived.subarray(0, spec.keyLength);
     const iv = derived.subarray(spec.keyLength);
 
+    const pieces: Buffer[] = [];
     try {
         const decipher = createDecipheriv(spec.node, key, iv);
         decipher.setAutoPadding(false);
         if (spec.tagLength) (decipher as unknown as { setAuthTag(tag: Buffer): void }).setAuthTag(header.tag);
-        return Buffer.concat([decipher.update(header.privateSection), decipher.final()]);
+        pieces.push(decipher.update(header.privateSection));
+        pieces.push(decipher.final());
+        return Buffer.concat(pieces);
     } catch {
         // The AEAD refuses outright; the others produce garbage that the
         // check words below catch
         throw new SshKeyError('Wrong passphrase', 'passphrase');
     } finally {
         derived.fill(0);
+        for (const piece of pieces) piece.fill(0);
     }
 }
 
-async function parseOpenSsh(text: string, passphrase: string): Promise<ParsedSshKey> {
-    const header = readOpenSshHeader(text);
+async function parseOpenSsh(file: Buffer, passphrase: Uint8Array): Promise<ParsedSshKey> {
+    const header = readOpenSshHeader(file);
     const type = typeOfPublicBlob(header.publicBlob);
     requireSupportedType(type);
     const encrypted = header.cipherName !== 'none';
     const plain = await decryptPrivateSection(header, passphrase);
+    try {
+        return openSshParts(header, type, encrypted, plain);
+    } finally {
+        plain.fill(0);
+    }
+}
 
+function openSshParts(header: OpenSshHeader, type: string, encrypted: boolean, plain: Buffer): ParsedSshKey {
     const reader = new WireReader(plain);
     if (reader.u32() !== reader.u32()) throw new SshKeyError('Wrong passphrase', 'passphrase');
     const privateType = reader.text();
@@ -308,6 +378,7 @@ async function parseOpenSsh(text: string, passphrase: string): Promise<ParsedSsh
 
 // PEM formats, through Node's crypto
 
+// Public values only: a JWK holds them as strings, which is fine for these
 const b64url = (value: string | undefined): Buffer => {
     if (typeof value !== 'string') throw new SshKeyError('Malformed key', 'format');
     return Buffer.from(value, 'base64url');
@@ -322,68 +393,174 @@ const EC_CURVES: Record<string, { name: string; bytes: number }> = {
 const leftPad = (value: Buffer, length: number): Buffer =>
     value.length >= length ? value : Buffer.concat([Buffer.alloc(length - value.length), value]);
 
+// Just enough DER to take the private values out of the exports Node writes:
+// the elements of a constructed value, as views into the buffer the caller
+// wipes. Single-byte tags, definite lengths
+function derElements(der: Buffer, start = 0, end = der.length): { tag: number; value: Buffer }[] {
+    const malformed = () => new SshKeyError('Malformed key', 'format');
+    const elements: { tag: number; value: Buffer }[] = [];
+    let at = start;
+    while (at < end) {
+        if (end - at < 2) throw malformed();
+        const tag = der[at++];
+        let length = der[at++];
+        if (length & 0x80) {
+            const octets = length & 0x7f;
+            if (octets === 0 || octets > 4 || end - at < octets) throw malformed();
+            length = 0;
+            for (let i = 0; i < octets; i++) length = length * 256 + der[at++];
+        }
+        if (length > end - at) throw malformed();
+        elements.push({ tag, value: der.subarray(at, at + length) });
+        at += length;
+    }
+    return elements;
+}
+
+function derSequence(der: Buffer): { tag: number; value: Buffer }[] {
+    const [outer] = derElements(der);
+    if (!outer || outer.tag !== 0x30) throw new SshKeyError('Malformed key', 'format');
+    return derElements(outer.value);
+}
+
+const DER_INTEGER = 0x02;
+const DER_OCTET_STRING = 0x04;
+
+function derValue(element: { tag: number; value: Buffer } | undefined, tag: number): Buffer {
+    if (!element || element.tag !== tag) throw new SshKeyError('Malformed key', 'format');
+    return element.value;
+}
+
+// RSAPrivateKey (PKCS#1): version, n, e, d, p, q, dp, dq, qi
+function rsaParts(der: Buffer): { publicParts: Buffer[]; privateParts: Buffer[] } {
+    const fields = derSequence(der);
+    const [n, e, d, p, q, , , qi] = fields.slice(1, 9).map(field => derValue(field, DER_INTEGER));
+    if (!qi) throw new SshKeyError('Malformed key', 'format');
+    return {
+        publicParts: [wireMpint(e), wireMpint(n)],
+        privateParts: [wireMpint(n), wireMpint(e), wireMpint(d), wireMpint(qi), wireMpint(p), wireMpint(q)],
+    };
+}
+
+// ECPrivateKey (SEC1): version, d, then the optional curve and point
+function ecScalar(der: Buffer): Buffer {
+    return derValue(derSequence(der)[1], DER_OCTET_STRING);
+}
+
+// PrivateKeyInfo (PKCS#8): version, algorithm, then an OCTET STRING holding
+// the 32-byte seed as an OCTET STRING of its own (RFC 8410)
+function ed25519Seed(der: Buffer): Buffer {
+    const wrapped = derValue(derSequence(der)[2], DER_OCTET_STRING);
+    const seed = derValue(derElements(wrapped)[0], DER_OCTET_STRING);
+    if (seed.length !== 32) throw new SshKeyError('Malformed key', 'format');
+    return seed;
+}
+
 function fromKeyObject(key: KeyObject, encrypted: boolean): ParsedSshKey {
-    const jwk = key.export({ format: 'jwk' }) as Record<string, string | undefined>;
     let type: string;
     let publicParts: Buffer[];
     let privateParts: Buffer[];
+    let der: Buffer | null = null;
 
-    switch (key.asymmetricKeyType) {
-        case 'rsa': {
-            type = 'ssh-rsa';
-            const n = b64url(jwk.n);
-            const e = b64url(jwk.e);
-            publicParts = [wireMpint(e), wireMpint(n)];
-            privateParts = [
-                wireMpint(n), wireMpint(e), wireMpint(b64url(jwk.d)),
-                wireMpint(b64url(jwk.qi)), wireMpint(b64url(jwk.p)), wireMpint(b64url(jwk.q)),
-            ];
-            break;
+    try {
+        switch (key.asymmetricKeyType) {
+            case 'rsa': {
+                type = 'ssh-rsa';
+                der = key.export({ type: 'pkcs1', format: 'der' }) as Buffer;
+                ({ publicParts, privateParts } = rsaParts(der));
+                break;
+            }
+            case 'ec': {
+                const jwk = createPublicKey(key).export({ format: 'jwk' }) as Record<string, string | undefined>;
+                const curve = EC_CURVES[jwk.crv ?? ''];
+                if (!curve) throw new SshKeyError(`Unsupported curve ${jwk.crv}`, 'unsupported');
+                type = `ecdsa-sha2-${curve.name}`;
+                const point = Buffer.concat([
+                    Buffer.from([0x04]),
+                    leftPad(b64url(jwk.x), curve.bytes),
+                    leftPad(b64url(jwk.y), curve.bytes),
+                ]);
+                der = key.export({ type: 'sec1', format: 'der' }) as Buffer;
+                publicParts = [wireString(curve.name), wireString(point)];
+                privateParts = [wireString(curve.name), wireString(point), wireMpint(ecScalar(der))];
+                break;
+            }
+            case 'ed25519': {
+                type = 'ssh-ed25519';
+                const jwk = createPublicKey(key).export({ format: 'jwk' }) as Record<string, string | undefined>;
+                const pk = b64url(jwk.x);
+                der = key.export({ type: 'pkcs8', format: 'der' }) as Buffer;
+                const seed = ed25519Seed(der);
+                // seed || pk, written straight into its wire string
+                const secret = Buffer.alloc(4 + seed.length + pk.length);
+                secret.writeUInt32BE(seed.length + pk.length, 0);
+                seed.copy(secret, 4);
+                pk.copy(secret, 4 + seed.length);
+                publicParts = [wireString(pk)];
+                privateParts = [wireString(pk), secret];
+                break;
+            }
+            case 'dsa':
+                throw new SshKeyError('DSA keys are not supported; OpenSSH itself no longer accepts them', 'unsupported');
+            default:
+                throw new SshKeyError(`Unsupported key type ${key.asymmetricKeyType}`, 'unsupported');
         }
-        case 'ec': {
-            const curve = EC_CURVES[jwk.crv ?? ''];
-            if (!curve) throw new SshKeyError(`Unsupported curve ${jwk.crv}`, 'unsupported');
-            type = `ecdsa-sha2-${curve.name}`;
-            const point = Buffer.concat([
-                Buffer.from([0x04]),
-                leftPad(b64url(jwk.x), curve.bytes),
-                leftPad(b64url(jwk.y), curve.bytes),
-            ]);
-            publicParts = [wireString(curve.name), wireString(point)];
-            privateParts = [wireString(curve.name), wireString(point), wireMpint(b64url(jwk.d))];
-            break;
-        }
-        case 'ed25519': {
-            type = 'ssh-ed25519';
-            const pk = b64url(jwk.x);
-            const seed = b64url(jwk.d);
-            publicParts = [wireString(pk)];
-            privateParts = [wireString(pk), wireString(Buffer.concat([seed, pk]))];
-            break;
-        }
-        case 'dsa':
-            throw new SshKeyError('DSA keys are not supported; OpenSSH itself no longer accepts them', 'unsupported');
-        default:
-            throw new SshKeyError(`Unsupported key type ${key.asymmetricKeyType}`, 'unsupported');
+    } finally {
+        der?.fill(0);
     }
 
     const publicBlob = Buffer.concat([wireString(type), ...publicParts]);
+    const joined = Buffer.concat(privateParts);
+    for (const part of privateParts) part.fill(0);
     return {
         type,
         fingerprint: fingerprintOf(publicBlob),
         comment: '',
         encrypted,
         publicBlob,
-        privateParts: Buffer.concat(privateParts),
+        privateParts: joined,
     };
 }
 
-function parsePem(text: string, passphrase: string): ParsedSshKey {
-    const encrypted = /-----BEGIN ENCRYPTED PRIVATE KEY-----|Proc-Type:\s*4,ENCRYPTED/i.test(text);
-    if (encrypted && !passphrase) throw new SshKeyError('This key needs a passphrase', 'passphrase');
+// ASCII case-insensitive search, for the markers the PEM checks used to find
+// with /i regexes on the decoded text
+function asciiLower(byte: number): number {
+    return byte >= 0x41 && byte <= 0x5a ? byte | 0x20 : byte;
+}
+
+function indexOfAsciiInsensitive(file: Buffer, needle: string, from = 0): number {
+    const lowered = Buffer.from(needle.toLowerCase(), 'latin1');
+    outer: for (let at = from; at + lowered.length <= file.length; at++) {
+        for (let i = 0; i < lowered.length; i++) {
+            if (asciiLower(file[at + i]) !== lowered[i]) continue outer;
+        }
+        return at;
+    }
+    return -1;
+}
+
+// -----BEGIN ENCRYPTED PRIVATE KEY----- or Proc-Type:\s*4,ENCRYPTED, any case
+function pemEncrypted(file: Buffer): boolean {
+    if (indexOfAsciiInsensitive(file, '-----BEGIN ENCRYPTED PRIVATE KEY-----') !== -1) return true;
+    const label = 'proc-type:';
+    for (let at = indexOfAsciiInsensitive(file, label); at !== -1; at = indexOfAsciiInsensitive(file, label, at + 1)) {
+        let next = at + label.length;
+        while (next < file.length && (file[next] === 0x20 || (file[next] >= 0x09 && file[next] <= 0x0d))) next++;
+        if (indexOfAsciiInsensitive(file.subarray(next, next + 11), '4,encrypted') === 0) return true;
+    }
+    return false;
+}
+
+function parsePem(file: Buffer, passphrase: Uint8Array): ParsedSshKey {
+    const encrypted = pemEncrypted(file);
+    if (encrypted && passphrase.length === 0) throw new SshKeyError('This key needs a passphrase', 'passphrase');
     let key: KeyObject;
     try {
-        key = createPrivateKey({ key: text, format: 'pem', passphrase: encrypted ? passphrase : undefined });
+        key = createPrivateKey({
+            key: file,
+            format: 'pem',
+            passphrase: encrypted ? Buffer.from(passphrase.buffer, passphrase.byteOffset, passphrase.byteLength) : undefined,
+        });
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (encrypted || /passphrase|bad decrypt/i.test(message)) {
@@ -396,56 +573,67 @@ function parsePem(text: string, passphrase: string): ParsedSshKey {
 
 // Entry points
 
-function asText(data: Uint8Array): string {
-    const text = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
-    if (text.includes('�') && !text.includes('-----BEGIN')) {
-        throw new SshKeyError('Not a private key file', 'format');
-    }
-    return text;
-}
+const NO_PASSPHRASE = new Uint8Array(0);
+const OPENSSH_BEGIN = '-----BEGIN OPENSSH PRIVATE KEY-----';
+const PEM_BEGINS = ['RSA ', 'EC ', 'DSA ', 'ENCRYPTED ', ''].map(kind => `-----BEGIN ${kind}PRIVATE KEY-----`);
+const PUTTY_MAGIC = Buffer.from('PuTTY-User-Key-File', 'latin1');
+
+const view = (data: Uint8Array): Buffer => Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+const isPutty = (file: Buffer) => file.subarray(0, PUTTY_MAGIC.length).equals(PUTTY_MAGIC);
+const isOpenSsh = (file: Buffer) => file.includes(OPENSSH_BEGIN);
+const isPem = (file: Buffer) => PEM_BEGINS.some(begin => file.includes(begin));
 
 export function looksLikePrivateKey(data: Uint8Array): boolean {
-    const head = Buffer.from(data.buffer, data.byteOffset, Math.min(data.byteLength, 128)).toString('latin1');
-    return /-----BEGIN (OPENSSH |RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----/.test(head) || head.startsWith('PuTTY-User-Key-File');
+    const head = view(data).subarray(0, 128);
+    return isOpenSsh(head) || isPem(head) || isPutty(head);
 }
 
-export async function parsePrivateKey(data: Uint8Array, passphrase = ''): Promise<ParsedSshKey> {
-    const text = asText(data);
-    if (text.startsWith('PuTTY-User-Key-File')) {
+export async function parsePrivateKey(data: Uint8Array, passphrase: Uint8Array = NO_PASSPHRASE): Promise<ParsedSshKey> {
+    const file = view(data);
+    if (isPutty(file)) {
         throw new SshKeyError('PuTTY keys are not supported; export the key in OpenSSH format from PuTTYgen', 'unsupported');
     }
-    if (/-----BEGIN OPENSSH PRIVATE KEY-----/.test(text)) return await parseOpenSsh(text, passphrase);
-    if (/-----BEGIN (RSA |EC |DSA |ENCRYPTED )?PRIVATE KEY-----/.test(text)) return parsePem(text, passphrase);
+    if (isOpenSsh(file)) return await parseOpenSsh(file, passphrase);
+    if (isPem(file)) return parsePem(file, passphrase);
     throw new SshKeyError('Not a private key file', 'format');
 }
 
 // The public blob, which removal from the agent is keyed on. An OpenSSH file
 // gives it up without the passphrase; a PEM file has to be opened
-export async function publicBlobOf(data: Uint8Array, passphrase = ''): Promise<Buffer> {
-    const text = asText(data);
-    if (/-----BEGIN OPENSSH PRIVATE KEY-----/.test(text)) return readOpenSshHeader(text).publicBlob;
-    return (await parsePrivateKey(data, passphrase)).publicBlob;
+export async function publicBlobOf(data: Uint8Array, passphrase: Uint8Array = NO_PASSPHRASE): Promise<Buffer> {
+    const file = view(data);
+    if (isOpenSsh(file)) {
+        const header = readOpenSshHeader(file);
+        header.privateSection.fill(0);
+        return header.publicBlob;
+    }
+    const key = await parsePrivateKey(data, passphrase);
+    key.privateParts.fill(0);
+    return key.publicBlob;
 }
 
 // What can be said about the key without its passphrase. An OpenSSH file
 // carries the public half in the clear; a PEM file gives nothing away until
 // it is opened, so it reads as encrypted with no type
 export async function readPublicInfo(data: Uint8Array): Promise<SshKeyInfo> {
-    const text = asText(data);
-    if (/-----BEGIN OPENSSH PRIVATE KEY-----/.test(text)) {
-        const header = readOpenSshHeader(text);
+    const file = view(data);
+    if (isOpenSsh(file)) {
+        const header = readOpenSshHeader(file);
+        header.privateSection.fill(0);
         const type = typeOfPublicBlob(header.publicBlob);
         requireSupportedType(type);
         let comment = '';
         if (header.cipherName === 'none') {
             try {
-                comment = (await parseOpenSsh(text, '')).comment;
+                const key = await parseOpenSsh(file, NO_PASSPHRASE);
+                key.privateParts.fill(0);
+                comment = key.comment;
             } catch { /* the public half still stands */ }
         }
         return { type, fingerprint: fingerprintOf(header.publicBlob), comment, encrypted: header.cipherName !== 'none' };
     }
-    const encrypted = /-----BEGIN ENCRYPTED PRIVATE KEY-----|Proc-Type:\s*4,ENCRYPTED/i.test(text);
-    if (encrypted) return { type: '', fingerprint: '', comment: '', encrypted: true };
-    const key = await parsePrivateKey(data, '');
+    if (pemEncrypted(file)) return { type: '', fingerprint: '', comment: '', encrypted: true };
+    const key = await parsePrivateKey(data, NO_PASSPHRASE);
+    key.privateParts.fill(0);
     return { type: key.type, fingerprint: key.fingerprint, comment: key.comment, encrypted: false };
 }

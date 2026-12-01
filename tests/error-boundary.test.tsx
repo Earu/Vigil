@@ -32,6 +32,7 @@ function installElectron() {
     (window as any).electron = {
         setUnsavedChanges: async (dirty: boolean) => { calls.unsaved.push(dirty); },
         reportVaultClosed: async () => { calls.vaultClosed++; },
+        recycleRenderer: async () => true,
     };
     return calls;
 }

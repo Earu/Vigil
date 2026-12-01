@@ -12,7 +12,8 @@ import {
     deriveSessionKey,
     sealPasswordSession,
     challengeFromSessionBlob,
-    openPasswordSession
+    openPasswordSession,
+    usingKey
 } from './biometrics-crypto';
 import { ArmError, ReleaseError, type QuickUnlockProvider } from './biometrics-provider';
 import { Passport } from './get-passport';
@@ -106,14 +107,14 @@ export const windowsHello: QuickUnlockProvider = {
             const entropy = loadOrCreateEntropy();
             if (!entropy) return null;
             return (password, material) =>
-                sealPasswordV4(password, material.binding, deriveKeyWithEntropy(material.secret, entropy));
+                usingKey(deriveKeyWithEntropy(material.secret, entropy), key => sealPasswordV4(password, material.binding, key));
         },
         // Without the DPAPI-wrapped half of the key material (new OS user
         // profile, deleted file) no blob can open
         opener() {
             const entropy = loadEntropy();
             if (!entropy) return null;
-            return (stored, secret) => openPasswordV4(stored, deriveKeyWithEntropy(secret, entropy));
+            return (stored, secret) => usingKey(deriveKeyWithEntropy(secret, entropy), key => openPasswordV4(stored, key));
         },
         // The DPAPI entropy is half the key for every v4 blob at once, so
         // dropping it also covers a blob the retirement sweep missed (a keytar
@@ -131,9 +132,9 @@ export const windowsHello: QuickUnlockProvider = {
     session: {
         seal(password, material) {
             const salt = randomBytes(32);
-            return { blob: sealPasswordSession(password, material.binding, deriveSessionKey(material.secret, salt)), salt };
+            return { blob: usingKey(deriveSessionKey(material.secret, salt), key => sealPasswordSession(password, material.binding, key)), salt };
         },
         binding: (sealed) => challengeFromSessionBlob(sealed.blob),
-        open: (sealed, secret) => openPasswordSession(sealed.blob, deriveSessionKey(secret, sealed.salt))
+        open: (sealed, secret) => usingKey(deriveSessionKey(secret, sealed.salt), key => openPasswordSession(sealed.blob, key))
     }
 };

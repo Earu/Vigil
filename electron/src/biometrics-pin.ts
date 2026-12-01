@@ -12,7 +12,12 @@ import { ArmError, ReleaseError, type QuickUnlockProvider } from './biometrics-p
 
 export const MAX_PIN_ATTEMPTS = 5;
 export const MIN_PIN_LENGTH = 6;
-export const PIN_PATTERN = /^\d{6,32}$/;
+// The PIN is ASCII digits held as bytes, never a string, so the caller can
+// wipe it: with the TPM key it unseals, it opens the session copy of the
+// master password this process holds
+export function isPinBytes(pin: Buffer): boolean {
+    return pin.length >= MIN_PIN_LENGTH && pin.length <= 32 && pin.every(byte => byte >= 0x30 && byte <= 0x39);
+}
 
 export type VaultResult<T> = ({ ok: true } & T) | { ok: false; code: string };
 
@@ -23,8 +28,8 @@ export interface PinVault {
     minPinLength?(): Promise<number>;
     guessesPerYear?(): Promise<number | null>;
     remainingTries?(): Promise<number | null>;
-    seal(account: string, data: Buffer, pin: string): Promise<VaultResult<{ sealed?: string }>>;
-    unseal(account: string, pin: string, sealed?: string): Promise<VaultResult<{ data: Buffer }>>;
+    seal(account: string, data: Buffer, pin: Buffer): Promise<VaultResult<{ sealed?: string }>>;
+    unseal(account: string, pin: Buffer, sealed?: string): Promise<VaultResult<{ data: Buffer }>>;
     readState(account: string): Promise<VaultResult<{ data: Buffer }>>;
     writeState(account: string, data: Buffer): Promise<boolean>;
     wipe(account: string): Promise<void>;
@@ -112,9 +117,9 @@ interface EnrolledKey {
     epoch: string;
 }
 
-async function enroll(vault: PinVault, account: string, pin: string): Promise<EnrolledKey> {
+async function enroll(vault: PinVault, account: string, pin: Buffer): Promise<EnrolledKey> {
     const minLength = await minPinLength(vault);
-    if (!PIN_PATTERN.test(pin) || pin.length < minLength) throw new ArmError(`A PIN is ${minLength} to 32 digits`);
+    if (!isPinBytes(pin) || pin.length < minLength) throw new ArmError(`A PIN is ${minLength} to 32 digits`);
 
     const { publicKey, privateKey } = generateKeyPairSync('x25519');
     const privateDer = privateKey.export({ format: 'der', type: 'pkcs8' });
@@ -132,8 +137,9 @@ async function enroll(vault: PinVault, account: string, pin: string): Promise<En
             throw new ArmError('Could not set up PIN unlock: the key store did not release the key it stored');
         }
         if (!vault.countsWrongPins) {
-            const decoy = (pin[0] === '0' ? '1' : '0') + pin.slice(1);
-            const refused = await vault.unseal(account, decoy, written.sealed);
+            const decoy = Buffer.from(pin);
+            decoy[0] = pin[0] === 0x30 ? 0x31 : 0x30;
+            const refused = await vault.unseal(account, decoy, written.sealed).finally(() => decoy.fill(0));
             if (refused.ok) refused.data.fill(0);
             if (refused.ok || refused.code !== 'wrong-pin') {
                 await vault.wipe(account);
@@ -191,8 +197,8 @@ export function createPinProvider(vault: PinVault): QuickUnlockProvider {
         },
 
         async release(target, binding, pin) {
-            if (!pin) throw new ReleaseError('wrong-pin', 'Enter your PIN');
-            if (!PIN_PATTERN.test(pin)) throw new ReleaseError('wrong-pin', 'A PIN is 6 to 32 digits');
+            if (!pin || pin.length === 0) throw new ReleaseError('wrong-pin', 'Enter your PIN');
+            if (!isPinBytes(pin)) throw new ReleaseError('wrong-pin', 'A PIN is 6 to 32 digits');
             return exclusive(target.account, () => attempt(target.account, binding, pin));
         },
 
@@ -241,7 +247,7 @@ export function createPinProvider(vault: PinVault): QuickUnlockProvider {
         return { publicKey: Buffer.from(read.state.publicKey, 'base64'), epoch: read.state.epoch };
     }
 
-    async function attempt(account: string, binding: Buffer, pin: string): Promise<Buffer> {
+    async function attempt(account: string, binding: Buffer, pin: Buffer): Promise<Buffer> {
         const read = await readState(vault, account);
         if (read.kind === 'missing') throw new ReleaseError('revoked', RESET_MESSAGE);
         if (read.kind === 'error') throw new ReleaseError('failed', `PIN state ${read.code}`);

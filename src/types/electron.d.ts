@@ -177,7 +177,8 @@ export interface IElectronAPI {
 	enableBiometrics: (dbPath: string, password: string, options?: { method?: QuickUnlockMethod; pin?: string }) => Promise<{ success: boolean; error?: string }>;
 	getBiometricPassword: (dbPath: string, pin?: string) => Promise<{
 		success: boolean;
-		password?: string;
+		/** UTF-8 bytes; the caller wipes them once used. */
+		password?: Uint8Array;
 		error?: string;
 		/** The stored credential is still usable; only this attempt failed. */
 		retry?: boolean;
@@ -245,6 +246,9 @@ export interface IElectronAPI {
 	showNotification: (options: { title: string, body: string }) => Promise<void>;
 	reportVaultOpened: (filePath: string) => Promise<{ duplicate: boolean }>;
 	reportVaultClosed: () => Promise<void>;
+	// After a lock: replace this window's renderer process. Refused while the
+	// main process has a vault registered to the window
+	recycleRenderer: () => Promise<boolean>;
 	sshAgentStatus: () => Promise<SshAgentStatus>;
 	sshAgentInspectKey: (data: Uint8Array, passphrase?: string) => Promise<SshKeyInspection>;
 	sshAgentAddKey: (data: Uint8Array, passphrase: string, options: SshAgentAddOptions) => Promise<{ success: true; fingerprint: string } | SshKeyFailure>;

@@ -42,11 +42,17 @@ const char* PlatformName();
 
 class Worker : public Napi::AsyncWorker {
 public:
-    Worker(Napi::Env env, Operation operation, Request request)
+    // Copied and the source scrubbed rather than moved: a short std::string
+    // keeps its characters inline, so a move copies the PIN and may leave it
+    // in the moved-from object
+    Worker(Napi::Env env, Operation operation, Request& request)
         : Napi::AsyncWorker(env),
           deferred_(Napi::Promise::Deferred::New(env)),
           operation_(operation),
-          request_(std::move(request)) {}
+          request_(request) {
+        Scrub(request.pin);
+        Scrub(request.input);
+    }
 
     ~Worker() override {
         Scrub(request_.pin);
@@ -87,7 +93,7 @@ private:
 };
 
 inline Napi::Value Queue(Napi::Env env, Operation operation, Request request) {
-    auto* worker = new Worker(env, operation, std::move(request));
+    auto* worker = new Worker(env, operation, request);
     worker->Queue();
     return worker->Promise();
 }
@@ -95,6 +101,13 @@ inline Napi::Value Queue(Napi::Env env, Operation operation, Request request) {
 inline std::vector<uint8_t> BufferBytes(const Napi::Value& value) {
     Napi::Buffer<uint8_t> buffer = value.As<Napi::Buffer<uint8_t>>();
     return std::vector<uint8_t>(buffer.Data(), buffer.Data() + buffer.Length());
+}
+
+// The PIN arrives as a Buffer so the JS side can wipe it; a JS string could
+// not be
+inline std::string PinBytes(const Napi::Value& value) {
+    Napi::Buffer<uint8_t> buffer = value.As<Napi::Buffer<uint8_t>>();
+    return std::string(reinterpret_cast<const char*>(buffer.Data()), buffer.Length());
 }
 
 inline Napi::Value Refuse(Napi::Env env, const char* usage) {
@@ -108,18 +121,18 @@ inline Napi::Value JsProbe(const Napi::CallbackInfo& info) {
 
 inline Napi::Value JsSeal(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (info.Length() < 3 || !info[0].IsString() || !info[1].IsBuffer() || !info[2].IsString()) {
-        return Refuse(env, "seal(name: string, data: Buffer, pin: string)");
+    if (info.Length() < 3 || !info[0].IsString() || !info[1].IsBuffer() || !info[2].IsBuffer()) {
+        return Refuse(env, "seal(name: string, data: Buffer, pin: Buffer)");
     }
-    return Queue(env, Seal, Request{info[0].As<Napi::String>().Utf8Value(), info[2].As<Napi::String>().Utf8Value(), BufferBytes(info[1])});
+    return Queue(env, Seal, Request{info[0].As<Napi::String>().Utf8Value(), PinBytes(info[2]), BufferBytes(info[1])});
 }
 
 inline Napi::Value JsUnseal(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
-    if (info.Length() < 3 || !info[0].IsString() || !info[1].IsString() || !info[2].IsBuffer()) {
-        return Refuse(env, "unseal(name: string, pin: string, sealed: Buffer)");
+    if (info.Length() < 3 || !info[0].IsString() || !info[1].IsBuffer() || !info[2].IsBuffer()) {
+        return Refuse(env, "unseal(name: string, pin: Buffer, sealed: Buffer)");
     }
-    return Queue(env, Unseal, Request{info[0].As<Napi::String>().Utf8Value(), info[1].As<Napi::String>().Utf8Value(), BufferBytes(info[2])});
+    return Queue(env, Unseal, Request{info[0].As<Napi::String>().Utf8Value(), PinBytes(info[1]), BufferBytes(info[2])});
 }
 
 inline Napi::Value JsRemove(const Napi::CallbackInfo& info) {

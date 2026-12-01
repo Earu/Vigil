@@ -76,12 +76,18 @@ export function rememberKeyMaterial(
 
 // The composite key kdbxweb opens the file with. KEYFILE_READ_FAILED is the
 // one failure a caller has to phrase for itself: the password had nothing to
-// do with it, and retyping it will not help
+// do with it, and retyping it will not help.
+//
+// Bytes (a quick unlock's release) are masked from a copy, since fromBinary
+// XORs and keeps the buffer it is given; the caller wipes its own
 export async function buildCredentials(
-    password: string,
+    password: string | Uint8Array,
     keyFile: KeyFileSelection | null,
     hardwareKey: HardwareKeySelection | null
 ): Promise<kdbxweb.Credentials> {
+    const masked = typeof password === 'string'
+        ? kdbxweb.ProtectedValue.fromString(password)
+        : kdbxweb.ProtectedValue.fromBinary(password.slice().buffer);
     let keyFileData: ArrayBuffer | undefined;
     if (keyFile) {
         const result = await window.electron?.readFile(keyFile.path);
@@ -94,7 +100,7 @@ export async function buildCredentials(
         keyFileData = new Uint8Array(result.data).buffer;
     }
     return new kdbxweb.Credentials(
-        kdbxweb.ProtectedValue.fromString(password),
+        masked,
         keyFileData,
         hardwareKey ? hardwareKeyChallengeCallback(hardwareKey.serial, hardwareKey.slot) : undefined
     );

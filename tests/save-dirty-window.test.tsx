@@ -82,6 +82,7 @@ const electronMock = {
     requestVaultFolderAccess: vi.fn(async () => ({ granted: false, reason: 'cancelled' })),
     trashConflictCopy: vi.fn(async () => ({ success: true })),
     reportVaultClosed: vi.fn(async () => {}),
+    recycleRenderer: vi.fn(async () => true),
     clearClipboard: vi.fn(async () => {}),
     saveFile: vi.fn(() => saveFileImpl()),
     saveToFile: vi.fn(async () => ({ success: true })),

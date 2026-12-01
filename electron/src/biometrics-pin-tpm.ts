@@ -1,6 +1,6 @@
 import { app } from 'electron';
 import { execFile } from 'child_process';
-import { createHash, randomBytes, randomInt } from 'crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import * as tpm from '../native/tpm';
@@ -53,12 +53,20 @@ let udevRulePath = UDEV_RULE_PATH;
 let pkexecPaths = ['/usr/bin/pkexec', '/run/wrappers/bin/pkexec'];
 let probeCache: ReturnType<typeof tpm.probe> | null = null;
 let allowUnprotectedCache: boolean | null = null;
-let pendingRecovery: { password: string; change: TpmLimitChange | null } | null = null;
+// The recovery password is the TPM's lockout auth: whoever holds it can
+// clear the wrong-PIN count and guess PINs without limit. Held as bytes so it
+// can be wiped once set or abandoned
+let pendingRecovery: { password: Buffer; change: TpmLimitChange | null } | null = null;
+
+function dropPendingRecovery(): void {
+    pendingRecovery?.password.fill(0);
+    pendingRecovery = null;
+}
 
 export function resetTpmForTests(device?: string, pkexec?: string[], rulePath?: string): void {
     probeCache = null;
     allowUnprotectedCache = null;
-    pendingRecovery = null;
+    dropPendingRecovery();
     if (device) linuxDevice = device;
     if (pkexec) pkexecPaths = pkexec;
     if (rulePath) udevRulePath = rulePath;
@@ -220,43 +228,76 @@ export async function grantTpmAccess(): Promise<TpmAccessResult> {
     return { success: true };
 }
 
-export async function beginTpmLockout(acceptLimits: boolean): Promise<{ success: true; password: string } | { success: false; error: string }> {
-    pendingRecovery = null;
+// Four groups of four, dash separated, as ASCII bytes
+function generateRecoveryPassword(): Buffer {
+    const password = Buffer.alloc(4 * 5 - 1);
+    let at = 0;
+    for (let group = 0; group < 4; group++) {
+        if (group > 0) password[at++] = 0x2d;
+        for (let i = 0; i < 4; i++) password[at++] = RECOVERY_ALPHABET.charCodeAt(randomInt(RECOVERY_ALPHABET.length));
+    }
+    return password;
+}
+
+// What the user typed back, with surrounding ASCII whitespace dropped and
+// letters lowercased, into a scratch copy the caller wipes
+function normalizeTyped(typed: Uint8Array): Buffer {
+    const blank = (byte: number) => byte === 0x20 || (byte >= 0x09 && byte <= 0x0d);
+    let start = 0;
+    let end = typed.length;
+    while (start < end && blank(typed[start])) start++;
+    while (end > start && blank(typed[end - 1])) end--;
+    const normalized = Buffer.from(typed.subarray(start, end));
+    for (let i = 0; i < normalized.length; i++) {
+        if (normalized[i] >= 0x41 && normalized[i] <= 0x5a) normalized[i] |= 0x20;
+    }
+    return normalized;
+}
+
+// The password goes back to be shown as a copy the caller wipes; the held
+// one stays until it is set or the setup is abandoned
+export async function beginTpmLockout(acceptLimits: boolean): Promise<{ success: true; password: Buffer } | { success: false; error: string }> {
+    dropPendingRecovery();
     const plan = await getTpmLockoutPlan();
     if (!plan.success) return plan;
     if (plan.change && !acceptLimits) return { success: false, error: 'Changing the limits needs your consent' };
-    const group = () => Array.from({ length: 4 }, () => RECOVERY_ALPHABET[randomInt(RECOVERY_ALPHABET.length)]).join('');
-    const password = [group(), group(), group(), group()].join('-');
-    pendingRecovery = { password, change: plan.change };
-    return { success: true, password };
+    pendingRecovery = { password: generateRecoveryPassword(), change: plan.change };
+    return { success: true, password: Buffer.from(pendingRecovery.password) };
 }
 
 export function cancelTpmLockout(): void {
-    pendingRecovery = null;
+    dropPendingRecovery();
 }
 
-export async function applyTpmLockout(typed: string): Promise<{ success: boolean; mismatch?: boolean; error?: string }> {
+// The caller owns `typed` and wipes it
+export async function applyTpmLockout(typed: Uint8Array): Promise<{ success: boolean; mismatch?: boolean; error?: string }> {
     if (!pendingRecovery) return { success: false, error: 'Start the setup again' };
-    if (typed.trim().toLowerCase() !== pendingRecovery.password) {
+    const normalized = normalizeTyped(typed);
+    const matches = normalized.length === pendingRecovery.password.length
+        && timingSafeEqual(normalized, pendingRecovery.password);
+    normalized.fill(0);
+    if (!matches) {
         return { success: false, mismatch: true, error: 'This does not match the recovery password' };
     }
-    const { password, change } = pendingRecovery;
+    const { password: auth, change } = pendingRecovery;
     pendingRecovery = null;
-    const lockout = await tpm.lockout();
-    if (!lockout.ok || lockout.lockoutAuthSet || lockout.maxTries < MIN_TRIES || !sameChange(limitChange(lockout), change)) {
-        return { success: false, error: 'The security chip changed since the setup started. Start it again' };
-    }
-    const limits = change && {
-        maxTries: change.maxTries?.to ?? lockout.maxTries,
-        recoveryInterval: change.recoveryInterval?.to ?? lockout.recoveryInterval,
-        lockoutRecovery: lockout.lockoutRecovery,
-    };
-    const auth = Buffer.from(password, 'utf8');
-    const result = await tpm.setLockout(auth, limits);
-    auth.fill(0);
-    if (!result.ok) {
-        console.error('Failed to set the TPM lockout password:', failure(result));
-        return { success: false, error: 'Vigil could not set the recovery password' };
+    try {
+        const lockout = await tpm.lockout();
+        if (!lockout.ok || lockout.lockoutAuthSet || lockout.maxTries < MIN_TRIES || !sameChange(limitChange(lockout), change)) {
+            return { success: false, error: 'The security chip changed since the setup started. Start it again' };
+        }
+        const limits = change && {
+            maxTries: change.maxTries?.to ?? lockout.maxTries,
+            recoveryInterval: change.recoveryInterval?.to ?? lockout.recoveryInterval,
+            lockoutRecovery: lockout.lockoutRecovery,
+        };
+        const result = await tpm.setLockout(auth, limits);
+        if (!result.ok) {
+            console.error('Failed to set the TPM lockout password:', failure(result));
+            return { success: false, error: 'Vigil could not set the recovery password' };
+        }
+    } finally {
+        auth.fill(0);
     }
     if (!await lockoutProtected()) {
         return { success: false, error: 'The recovery password was set, but the security chip still does not limit wrong PINs' };

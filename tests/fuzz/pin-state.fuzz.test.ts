@@ -12,12 +12,12 @@ import { settings, anyValue, bytes } from './fuzz';
 // one the arming sealed under, and every refusal must be a typed error the
 // caller knows how to turn into a message
 
-const PIN = '482915';
-const WRONG_PIN = '000000';
+const PIN = Buffer.from('482915');
+const WRONG_PIN = Buffer.from('000000');
 const TARGET = { account: 'vault_salt', dbPath: '/vault.kdbx', dbName: 'vault.kdbx' };
 
 function memoryVault() {
-    const objects = new Map<string, { data: Buffer; pin: string }>();
+    const objects = new Map<string, { data: Buffer; pin: Buffer }>();
     const states = new Map<string, Buffer>();
     let next = 0;
     const vault: PinVault = {
@@ -25,13 +25,13 @@ function memoryVault() {
         refusal: async () => null,
         async seal(_account, data, pin) {
             const id = `object-${next++}`;
-            objects.set(id, { data: Buffer.from(data), pin });
+            objects.set(id, { data: Buffer.from(data), pin: Buffer.from(pin) });
             return { ok: true, sealed: id };
         },
         async unseal(_account, pin, sealed) {
             const object = sealed === undefined ? undefined : objects.get(sealed);
             if (!object) return { ok: false, code: 'not-found' };
-            if (object.pin !== pin) return { ok: false, code: 'wrong-pin' };
+            if (!object.pin.equals(pin)) return { ok: false, code: 'wrong-pin' };
             return { ok: true, data: Buffer.from(object.data) };
         },
         async readState(account) {

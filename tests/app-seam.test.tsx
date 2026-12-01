@@ -96,6 +96,7 @@ const electronMock = {
     requestVaultFolderAccess: vi.fn(async () => ({ granted: false, reason: 'cancelled' })),
     trashConflictCopy: vi.fn(async () => ({ success: true })),
     reportVaultClosed: vi.fn(async () => {}),
+    recycleRenderer: vi.fn(async () => true),
     clearClipboard: vi.fn(async () => {}),
     copySecret: vi.fn(async () => ({ success: true })),
     saveFile: vi.fn(async () => ({ success: true, filePath: '/fake.kdbx' })),
@@ -162,6 +163,65 @@ describe('locking', () => {
         expect(electronMock.reportVaultClosed).toHaveBeenCalled();
         expect(electronMock.setUnsavedChanges).toHaveBeenCalledWith(false);
         expect(electronMock.clearClipboard).toHaveBeenCalled();
+    });
+
+    it('asks main to recycle the renderer after telling it the vault closed', async () => {
+        await openVault();
+        await act(async () => { fire('trigger-lock'); });
+        await flush();
+
+        expect(electronMock.recycleRenderer).toHaveBeenCalledTimes(1);
+        expect(electronMock.reportVaultClosed.mock.invocationCallOrder[0])
+            .toBeLessThan(electronMock.recycleRenderer.mock.invocationCallOrder[0]);
+    });
+
+    it('recycles only once a save that outlived the lock has written, and not over a vault opened meanwhile', async () => {
+        KeepassDatabaseService.setPath('/fake.kdbx');
+        await flush();
+        const { kdbxDb } = await openVault();
+
+        const pendingWrite = () => {
+            let finish!: () => void;
+            electronMock.saveToFile.mockImplementationOnce(() => new Promise(resolve => {
+                finish = () => resolve({ success: true });
+            }));
+            return () => finish();
+        };
+
+        let finishWrite = pendingWrite();
+        act(() => {
+            holder.passwordView.onDatabaseChange(KeepassDatabaseService.convertKdbxToDatabase(kdbxDb));
+        });
+        await waitFor(() => expect(electronMock.saveToFile).toHaveBeenCalledTimes(1), { timeout: 5000 });
+        await act(async () => { fire('trigger-lock'); });
+        await flush();
+        expect(electronMock.recycleRenderer).not.toHaveBeenCalled();
+
+        await act(async () => { finishWrite(); });
+        await flush();
+        expect(electronMock.recycleRenderer).toHaveBeenCalledTimes(1);
+
+        // Same again, but the vault is open once more when the save lands
+        electronMock.recycleRenderer.mockClear();
+        const reopened = await makeDb();
+        await act(async () => {
+            await holder.auth.onDatabaseOpen(KeepassDatabaseService.convertKdbxToDatabase(reopened), reopened);
+        });
+        KeepassDatabaseService.setPath('/fake.kdbx');
+        finishWrite = pendingWrite();
+        act(() => {
+            holder.passwordView.onDatabaseChange(KeepassDatabaseService.convertKdbxToDatabase(reopened));
+        });
+        await waitFor(() => expect(electronMock.saveToFile).toHaveBeenCalledTimes(2), { timeout: 5000 });
+        await act(async () => { fire('trigger-lock'); });
+        const again = await makeDb();
+        await act(async () => {
+            await holder.auth.onDatabaseOpen(KeepassDatabaseService.convertKdbxToDatabase(again), again);
+        });
+        await act(async () => { finishWrite(); });
+        await flush();
+        expect(electronMock.recycleRenderer).not.toHaveBeenCalled();
+        expect(screen.getByTestId('password-view')).toBeTruthy();
     });
 
     it('does not put the vault back on screen when a save finishes after the lock', async () => {

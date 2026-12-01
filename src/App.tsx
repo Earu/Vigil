@@ -616,8 +616,19 @@ function App() {
 		// get-totp answers for nothing the browser has not asked for again
 		BrowserIntegrationService.forgetReleases();
 		window.electron?.reportVaultClosed().catch(() => {});
+		void recycleAfterLock();
 	};
-	shortcutActions.current = { lock: () => handleLock(), vaultOpen: database !== null };
+
+	// What the closed session decrypted stays in this process's heap as
+	// strings nothing can wipe, so the renderer is swapped for a fresh process
+	// (main, recycleRenderer). A save outlives the lock by design and is
+	// waited for; a vault opened again meanwhile keeps its process
+	const recycleAfterLock = async () => {
+		await KeepassDatabaseService.savesSettled();
+		if (kdbxDbRef.current !== null) return;
+		window.electron?.recycleRenderer().catch(() => {});
+	};
+	shortcutActions.current ={ lock: () => handleLock(), vaultOpen: database !== null };
 
 	// Rethrows on failure so callers that answer someone (browser integration)
 	// report the save as failed instead of claiming success. UI callers go

@@ -117,8 +117,8 @@ export const PasswordForm = ({
         setHardwareKey(remembered.hardwareKey);
     }, [databasePath]);
 
-    const buildCredentials = (passwordStr: string): Promise<kdbxweb.Credentials> =>
-        buildVaultCredentials(passwordStr, keyFile, hardwareKey);
+    const buildCredentials = (password: string | Uint8Array): Promise<kdbxweb.Credentials> =>
+        buildVaultCredentials(password, keyFile, hardwareKey);
 
     const rememberKeyFile = (dbPath: string | null | undefined) => rememberKeyMaterial(dbPath, keyFile, hardwareKey);
 
@@ -375,12 +375,18 @@ export const PasswordForm = ({
                 throw new Error('Failed to get biometric password');
             }
 
+            const released = biometricResult.password;
+            let credentials: kdbxweb.Credentials;
+            try {
+                credentials = await buildCredentials(released);
+            } finally {
+                released.fill(0);
+            }
+
             const result = await window.electron.readFile(databasePath);
             if (!result.success || !result.data) {
                 throw new Error(`FILE_READ_FAILED:${result.error || 'Failed to read file'}`);
             }
-
-            const credentials = await buildCredentials(biometricResult.password);
 
             const bytes = new Uint8Array(result.data.buffer).buffer;
             KeepassDatabaseService.assertKdfOpenable(bytes);

@@ -1,6 +1,6 @@
 import { Notification, BrowserWindow, desktopCapturer, screen, shell } from 'electron';
 import { handle, on } from './ipc-guard';
-import { findVaultWindow, registerVault, unregisterWindow, focusWindow, setUnsavedChanges, requestVaultFolderAccess } from './window';
+import { findVaultWindow, registerVault, unregisterWindow, focusWindow, setUnsavedChanges, requestVaultFolderAccess, getVaultWindows, recycleRenderer } from './window';
 import { hashPassword } from './crypto';
 import { openExternal, getPlatform, getAppIconPath } from './utils';
 import { clearClipboard, copySecret } from './clipboard';
@@ -56,15 +56,27 @@ import type { QuickUnlockMethod } from './biometrics-provider';
 
 const QUICK_UNLOCK_METHODS: readonly QuickUnlockMethod[] = ['touch-id', 'windows-hello', 'pin'];
 
-const isPin = (value: unknown): value is string => typeof value === 'string' && value.length <= 64;
+// The PIN crosses as bytes, like the master password, and is wiped once the
+// call settles. A Buffer view over them is what the native addons take
+const isPin = (value: unknown): value is Uint8Array => value instanceof Uint8Array && value.length <= 64;
+const pinBuffer = (pin: Uint8Array): Buffer => Buffer.from(pin.buffer, pin.byteOffset, pin.byteLength);
 
-function parseEnableOptions(options: unknown): { method?: QuickUnlockMethod; pin?: string } | null {
+function wipeIfBytes(value: unknown): void {
+    if (value instanceof Uint8Array) value.fill(0);
+}
+
+// An SSH key passphrase: bytes, or none. A string is refused as none, so the
+// key reports that it needs one rather than main holding the text
+const NO_PASSPHRASE = new Uint8Array(0);
+const passphraseBytes = (value: unknown): Uint8Array => value instanceof Uint8Array ? value : NO_PASSPHRASE;
+
+function parseEnableOptions(options: unknown): { method?: QuickUnlockMethod; pin?: Buffer } | null {
     if (options === undefined || options === null) return {};
     if (typeof options !== 'object') return null;
     const { method, pin } = options as { method?: unknown; pin?: unknown };
     if (method !== undefined && !QUICK_UNLOCK_METHODS.includes(method as QuickUnlockMethod)) return null;
     if (pin !== undefined && !isPin(pin)) return null;
-    return { method: method as QuickUnlockMethod | undefined, pin };
+    return { method: method as QuickUnlockMethod | undefined, pin: pin === undefined ? undefined : pinBuffer(pin) };
 }
 
 export function setupIpcHandlers(): void {
@@ -366,6 +378,16 @@ export function setupIpcHandlers(): void {
         releaseWindow(senderWindow.id).catch(() => {});
     });
 
+    // The renderer asks once its lock is done and no save is running. A
+    // window this process still has a vault registered to is never recycled,
+    // whatever its renderer says
+    handle('recycle-renderer', (event) => {
+        const senderWindow = BrowserWindow.fromWebContents(event.sender);
+        if (!senderWindow || getVaultWindows().includes(senderWindow)) return false;
+        setImmediate(() => recycleRenderer(senderWindow));
+        return true;
+    });
+
     // SSH agent: private keys stored as entry attachments, pushed into the
     // agent the user already runs (see ssh-agent.ts). The renderer sends the
     // attachment bytes and the entry password each time; the main process
@@ -395,12 +417,13 @@ export function setupIpcHandlers(): void {
 
     // What the UI shows for a key attachment: type and fingerprint, and
     // whether the entry password opens it
+    // The key file and its passphrase cross as bytes and are wiped here once
+    // the call settles, as the master password is
     handle('ssh-agent-inspect-key', async (_, data: unknown, passphrase?: unknown) => {
         try {
             const bytes = keyBytes(data);
-            const secret = typeof passphrase === 'string' ? passphrase : '';
             try {
-                const key = await parsePrivateKey(bytes, secret);
+                const key = await parsePrivateKey(bytes, passphraseBytes(passphrase));
                 key.privateParts.fill(0);
                 return { success: true as const, type: key.type, fingerprint: key.fingerprint, comment: key.comment, encrypted: key.encrypted };
             } catch (error) {
@@ -410,6 +433,9 @@ export function setupIpcHandlers(): void {
             }
         } catch (error) {
             return keyFailure(error);
+        } finally {
+            wipeIfBytes(data);
+            wipeIfBytes(passphrase);
         }
     });
 
@@ -418,7 +444,7 @@ export function setupIpcHandlers(): void {
             const bytes = keyBytes(data);
             const opts = (options && typeof options === 'object' ? options : {}) as Record<string, unknown>;
             const lifetime = Number(opts.lifetimeSeconds);
-            const key = await parsePrivateKey(bytes, typeof passphrase === 'string' ? passphrase : '');
+            const key = await parsePrivateKey(bytes, passphraseBytes(passphrase));
             try {
                 await addKeyForWindow(BrowserWindow.fromWebContents(event.sender), key, {
                     // The key's own comment wins; the entry's is the fallback for keys
@@ -433,18 +459,24 @@ export function setupIpcHandlers(): void {
             return { success: true as const, fingerprint: key.fingerprint };
         } catch (error) {
             return keyFailure(error);
+        } finally {
+            wipeIfBytes(data);
+            wipeIfBytes(passphrase);
         }
     });
 
     handle('ssh-agent-remove-key', async (event, data: unknown, passphrase?: unknown) => {
         try {
-            const blob = await publicBlobOf(keyBytes(data), typeof passphrase === 'string' ? passphrase : '');
+            const blob = await publicBlobOf(keyBytes(data), passphraseBytes(passphrase));
             const removed = await removeIdentity(blob);
             const senderWindow = BrowserWindow.fromWebContents(event.sender);
             forgetKeyForWindow(senderWindow?.id ?? null, fingerprintOf(blob));
             return removed ? { success: true as const } : { success: false as const, error: 'The agent does not hold this key', code: 'agent' };
         } catch (error) {
             return keyFailure(error);
+        } finally {
+            wipeIfBytes(data);
+            wipeIfBytes(passphrase);
         }
     });
 
@@ -547,18 +579,29 @@ export function setupIpcHandlers(): void {
         if (!senderWindow || !consumeRecentGesture(senderWindow)) {
             return { success: false, error: 'The setup must follow a click in the window' };
         }
-        return await beginTpmLockout(acceptLimits);
+        const result = await beginTpmLockout(acceptLimits);
+        // Shown to the user, so it has to reach the renderer; this copy goes
+        // once the reply is out
+        if (result.success) {
+            const shown = result.password;
+            setImmediate(() => shown.fill(0));
+        }
+        return result;
     });
 
     handle('tpm-cancel-lockout', () => cancelTpmLockout());
 
     handle('tpm-apply-lockout', async (event, typed: unknown) => {
-        if (typeof typed !== 'string' || typed.length > 64) return { success: false, error: 'Invalid password' };
-        const senderWindow = BrowserWindow.fromWebContents(event.sender);
-        if (!senderWindow || !consumeRecentGesture(senderWindow)) {
-            return { success: false, error: 'The setup must follow a click in the window' };
+        if (!(typed instanceof Uint8Array) || typed.length > 64) return { success: false, error: 'Invalid password' };
+        try {
+            const senderWindow = BrowserWindow.fromWebContents(event.sender);
+            if (!senderWindow || !consumeRecentGesture(senderWindow)) {
+                return { success: false, error: 'The setup must follow a click in the window' };
+            }
+            return await applyTpmLockout(typed);
+        } finally {
+            typed.fill(0);
         }
-        return await applyTpmLockout(typed);
     });
 
     // Gated like the file channels: get-biometric-password hands out a
@@ -569,17 +612,33 @@ export function setupIpcHandlers(): void {
         return await hasBiometricsEnabled(dbPath);
     });
 
-    handle('enable-biometrics', async (_, dbPath: string, password: string, options?: unknown) => {
-        if (!isPathGranted(dbPath)) return { success: false, error: 'Unknown database path' };
-        const parsed = parseEnableOptions(options);
-        if (!parsed) return { success: false, error: 'Invalid unlock options' };
-        return await enableBiometrics(dbPath, password, parsed);
+    // The master password crosses as bytes in both directions and is wiped
+    // here once used, as the argon2 input is: a string cannot be, and this
+    // process can outlive every window
+    handle('enable-biometrics', async (_, dbPath: string, password: unknown, options?: unknown) => {
+        if (!(password instanceof Uint8Array)) return { success: false, error: 'Invalid password' };
+        try {
+            if (!isPathGranted(dbPath)) return { success: false, error: 'Unknown database path' };
+            const parsed = parseEnableOptions(options);
+            if (!parsed) return { success: false, error: 'Invalid unlock options' };
+            return await enableBiometrics(dbPath, password, parsed);
+        } finally {
+            password.fill(0);
+            if (options !== null && typeof options === 'object') wipeIfBytes((options as { pin?: unknown }).pin);
+        }
     });
 
     handle('get-biometric-password', async (_, dbPath: string, pin?: unknown) => {
-        if (!isPathGranted(dbPath)) return { success: false, error: 'Unknown database path' };
-        if (pin !== undefined && !isPin(pin)) return { success: false, error: 'Invalid PIN' };
-        return await getBiometricPassword(dbPath, pin);
+        try {
+            if (!isPathGranted(dbPath)) return { success: false, error: 'Unknown database path' };
+            if (pin !== undefined && !isPin(pin)) return { success: false, error: 'Invalid PIN' };
+            const result = await getBiometricPassword(dbPath, pin === undefined ? undefined : pinBuffer(pin));
+            const released = result.password;
+            if (released) setImmediate(() => released.fill(0));
+            return result;
+        } finally {
+            wipeIfBytes(pin);
+        }
     });
 
     handle('disable-biometrics', async (_, dbPath: string) => {

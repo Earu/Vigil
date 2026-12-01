@@ -75,7 +75,7 @@ describe.skipIf(!hasAgent)('the ssh-agent client', () => {
     });
 
     it('adds a key the agent then lists under the fingerprint ssh-keygen printed, and removes it', async () => {
-        const key = await parsePrivateKey(load('ed25519_enc'), 'correct horse');
+        const key = await parsePrivateKey(load('ed25519_enc'), new TextEncoder().encode('correct horse'));
         await addIdentity(key, { comment: 'from vigil' });
 
         expect(sshAddList()).toHaveLength(1);
@@ -89,7 +89,7 @@ describe.skipIf(!hasAgent)('the ssh-agent client', () => {
 
     it('adds every supported key type', async () => {
         for (const [name, passphrase] of [['rsa_pem', ''], ['ecdsa256_enc', 'correct horse'], ['ecdsa384_pem', ''], ['rsa_openssh', '']] as const) {
-            const key = await parsePrivateKey(load(name), passphrase);
+            const key = await parsePrivateKey(load(name), new TextEncoder().encode(passphrase));
             await addIdentity(key, { comment: name });
         }
         const listed = sshAddList();

@@ -75,10 +75,37 @@ export function deriveKeyWithEntropy(signature: Buffer, entropy: Buffer): Buffer
     return Buffer.from(hkdfSync('sha256', signature, entropy, 'vigil-biometric-v4', 32));
 }
 
-function sealWithPrefix(prefix: string, password: string, challenge: Buffer, key: Buffer): string {
+// The password and everything that opens it are bytes, never strings: a
+// string cannot be wiped, and the main process can outlive every window
+// (tray). Keys derived here are zeroed once used; a caller wipes what it
+// passed in and what it got back
+export function usingKey<T>(key: Buffer, use: (key: Buffer) => T): T {
+    try {
+        return use(key);
+    } finally {
+        key.fill(0);
+    }
+}
+
+// GCM hands the plaintext out of update() before final() has checked the
+// tag, so the output of a forged blob is wiped rather than left behind
+function decrypt(key: Buffer, iv: Buffer, tag: Buffer, encrypted: Buffer): Buffer {
+    const decipher = createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const plain = decipher.update(encrypted);
+    try {
+        decipher.final();
+    } catch (error) {
+        plain.fill(0);
+        throw error;
+    }
+    return plain;
+}
+
+function sealWithPrefix(prefix: string, password: Uint8Array, challenge: Buffer, key: Buffer): string {
     const iv = randomBytes(IV_LENGTH);
     const cipher = createCipheriv('aes-256-gcm', key, iv);
-    const encrypted = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
+    const encrypted = Buffer.concat([cipher.update(password), cipher.final()]);
     const tag = cipher.getAuthTag();
     return prefix + Buffer.concat([challenge, iv, tag, encrypted]).toString('base64');
 }
@@ -91,7 +118,7 @@ function challengeWithPrefix(prefix: string, blob: string): Buffer {
     return data.subarray(0, CHALLENGE_LENGTH);
 }
 
-function openWithPrefix(prefix: string, blob: string, key: Buffer): string {
+function openWithPrefix(prefix: string, blob: string, key: Buffer): Buffer {
     const data = Buffer.from(blob.slice(prefix.length), 'base64');
     if (data.length < CHALLENGE_LENGTH + IV_LENGTH + TAG_LENGTH) {
         throw new Error('Malformed biometric blob');
@@ -99,12 +126,10 @@ function openWithPrefix(prefix: string, blob: string, key: Buffer): string {
     const iv = data.subarray(CHALLENGE_LENGTH, CHALLENGE_LENGTH + IV_LENGTH);
     const tag = data.subarray(CHALLENGE_LENGTH + IV_LENGTH, CHALLENGE_LENGTH + IV_LENGTH + TAG_LENGTH);
     const encrypted = data.subarray(CHALLENGE_LENGTH + IV_LENGTH + TAG_LENGTH);
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    return decipher.update(encrypted, undefined, 'utf8') + decipher.final('utf8');
+    return decrypt(key, iv, tag, encrypted);
 }
 
-export function sealPasswordV4(password: string, challenge: Buffer, key: Buffer): string {
+export function sealPasswordV4(password: Uint8Array, challenge: Buffer, key: Buffer): string {
     return sealWithPrefix(V4_PREFIX, password, challenge, key);
 }
 
@@ -112,7 +137,7 @@ export function challengeFromV4Blob(blob: string): Buffer {
     return challengeWithPrefix(V4_PREFIX, blob);
 }
 
-export function openPasswordV4(blob: string, key: Buffer): string {
+export function openPasswordV4(blob: string, key: Buffer): Buffer {
     return openWithPrefix(V4_PREFIX, blob, key);
 }
 
@@ -123,7 +148,7 @@ export function deriveSessionKey(signature: Buffer, salt: Buffer): Buffer {
     return Buffer.from(hkdfSync('sha256', signature, salt, 'vigil-biometric-session', 32));
 }
 
-export function sealPasswordSession(password: string, challenge: Buffer, key: Buffer): string {
+export function sealPasswordSession(password: Uint8Array, challenge: Buffer, key: Buffer): string {
     return sealWithPrefix(SESSION_PREFIX, password, challenge, key);
 }
 
@@ -131,7 +156,7 @@ export function challengeFromSessionBlob(blob: string): Buffer {
     return challengeWithPrefix(SESSION_PREFIX, blob);
 }
 
-export function openPasswordSession(blob: string, key: Buffer): string {
+export function openPasswordSession(blob: string, key: Buffer): Buffer {
     return openWithPrefix(SESSION_PREFIX, blob, key);
 }
 
@@ -141,34 +166,36 @@ export function openPasswordSession(blob: string, key: Buffer): string {
 // gate, and the two scopes derive different keys from the same item: a blob
 // cannot be moved between them, so a session copy that somehow reached disk
 // is unreadable rather than quietly persistent
-function sealKeychain(prefix: string, info: string, password: string, keychainKey: Buffer): string {
-    const key = Buffer.from(hkdfSync('sha256', keychainKey, Buffer.alloc(0), info, 32));
-    const iv = randomBytes(IV_LENGTH);
-    const cipher = createCipheriv('aes-256-gcm', key, iv);
-    const encrypted = Buffer.concat([cipher.update(password, 'utf8'), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    return prefix + Buffer.concat([iv, tag, encrypted]).toString('base64');
+function keychainAesKey(keychainKey: Buffer, info: string): Buffer {
+    return Buffer.from(hkdfSync('sha256', keychainKey, Buffer.alloc(0), info, 32));
 }
 
-function openKeychain(prefix: string, info: string, blob: string, keychainKey: Buffer): string {
+function sealKeychain(prefix: string, info: string, password: Uint8Array, keychainKey: Buffer): string {
+    return usingKey(keychainAesKey(keychainKey, info), key => {
+        const iv = randomBytes(IV_LENGTH);
+        const cipher = createCipheriv('aes-256-gcm', key, iv);
+        const encrypted = Buffer.concat([cipher.update(password), cipher.final()]);
+        const tag = cipher.getAuthTag();
+        return prefix + Buffer.concat([iv, tag, encrypted]).toString('base64');
+    });
+}
+
+function openKeychain(prefix: string, info: string, blob: string, keychainKey: Buffer): Buffer {
     const data = Buffer.from(blob.slice(prefix.length), 'base64');
     if (data.length < IV_LENGTH + TAG_LENGTH) {
         throw new Error('Malformed biometric blob');
     }
-    const key = Buffer.from(hkdfSync('sha256', keychainKey, Buffer.alloc(0), info, 32));
     const iv = data.subarray(0, IV_LENGTH);
     const tag = data.subarray(IV_LENGTH, IV_LENGTH + TAG_LENGTH);
     const encrypted = data.subarray(IV_LENGTH + TAG_LENGTH);
-    const decipher = createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    return decipher.update(encrypted, undefined, 'utf8') + decipher.final('utf8');
+    return usingKey(keychainAesKey(keychainKey, info), key => decrypt(key, iv, tag, encrypted));
 }
 
-export function sealWithKeychainKey(password: string, keychainKey: Buffer): string {
+export function sealWithKeychainKey(password: Uint8Array, keychainKey: Buffer): string {
     return sealKeychain(V3_PREFIX, 'vigil-biometric-v3', password, keychainKey);
 }
 
-export function openWithKeychainKey(blob: string, keychainKey: Buffer): string {
+export function openWithKeychainKey(blob: string, keychainKey: Buffer): Buffer {
     return openKeychain(V3_PREFIX, 'vigil-biometric-v3', blob, keychainKey);
 }
 
@@ -183,34 +210,34 @@ export function isPinBlob(blob: string): boolean {
     return blob.startsWith(PIN_PREFIX);
 }
 
-export function sealPinPassword(password: string, ephemeralPublic: Buffer, shared: Buffer): string {
-    return sealWithPrefix(PIN_PREFIX, password, ephemeralPublic, pinKey(shared, ephemeralPublic, 'vigil-pin-v1'));
+export function sealPinPassword(password: Uint8Array, ephemeralPublic: Buffer, shared: Buffer): string {
+    return usingKey(pinKey(shared, ephemeralPublic, 'vigil-pin-v1'), key => sealWithPrefix(PIN_PREFIX, password, ephemeralPublic, key));
 }
 
 export function pinBindingFromBlob(blob: string): Buffer {
     return challengeWithPrefix(PIN_PREFIX, blob);
 }
 
-export function openPinPassword(blob: string, shared: Buffer): string {
-    return openWithPrefix(PIN_PREFIX, blob, pinKey(shared, pinBindingFromBlob(blob), 'vigil-pin-v1'));
+export function openPinPassword(blob: string, shared: Buffer): Buffer {
+    return usingKey(pinKey(shared, pinBindingFromBlob(blob), 'vigil-pin-v1'), key => openWithPrefix(PIN_PREFIX, blob, key));
 }
 
-export function sealPinSession(password: string, ephemeralPublic: Buffer, shared: Buffer): string {
-    return sealWithPrefix(PIN_SESSION_PREFIX, password, ephemeralPublic, pinKey(shared, ephemeralPublic, 'vigil-pin-session'));
+export function sealPinSession(password: Uint8Array, ephemeralPublic: Buffer, shared: Buffer): string {
+    return usingKey(pinKey(shared, ephemeralPublic, 'vigil-pin-session'), key => sealWithPrefix(PIN_SESSION_PREFIX, password, ephemeralPublic, key));
 }
 
 export function pinSessionBinding(blob: string): Buffer {
     return challengeWithPrefix(PIN_SESSION_PREFIX, blob);
 }
 
-export function openPinSession(blob: string, shared: Buffer): string {
-    return openWithPrefix(PIN_SESSION_PREFIX, blob, pinKey(shared, pinSessionBinding(blob), 'vigil-pin-session'));
+export function openPinSession(blob: string, shared: Buffer): Buffer {
+    return usingKey(pinKey(shared, pinSessionBinding(blob), 'vigil-pin-session'), key => openWithPrefix(PIN_SESSION_PREFIX, blob, key));
 }
 
-export function sealSessionWithKeychainKey(password: string, keychainKey: Buffer): string {
+export function sealSessionWithKeychainKey(password: Uint8Array, keychainKey: Buffer): string {
     return sealKeychain(MAC_SESSION_PREFIX, 'vigil-biometric-mac-session', password, keychainKey);
 }
 
-export function openSessionWithKeychainKey(blob: string, keychainKey: Buffer): string {
+export function openSessionWithKeychainKey(blob: string, keychainKey: Buffer): Buffer {
     return openKeychain(MAC_SESSION_PREFIX, 'vigil-biometric-mac-session', blob, keychainKey);
 }

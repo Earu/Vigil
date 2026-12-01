@@ -29,15 +29,15 @@ export class ReleaseError extends Error {
 export interface PersistentCodec {
     isBlob(stored: string): boolean;
     binding(stored: string): Buffer;
-    sealer(): ((password: string, material: KeyMaterial) => string) | null;
-    opener(): ((stored: string, secret: Buffer) => string) | null;
+    sealer(): ((password: Uint8Array, material: KeyMaterial) => string) | null;
+    opener(): ((stored: string, secret: Buffer) => Buffer) | null;
     retireAll?(): void;
 }
 
 export interface SessionCodec {
-    seal(password: string, material: KeyMaterial): SessionSeal;
+    seal(password: Uint8Array, material: KeyMaterial): SessionSeal;
     binding(sealed: SessionSeal): Buffer;
-    open(sealed: SessionSeal, secret: Buffer): string;
+    open(sealed: SessionSeal, secret: Buffer): Buffer;
 }
 
 export interface QuickUnlockProvider {
@@ -52,8 +52,8 @@ export interface QuickUnlockProvider {
     refusal(): Promise<string | null>;
     minPinLength?(): Promise<number>;
     guessesPerYear?(): Promise<number | null>;
-    arm(target: UnlockTarget, confirm: boolean, pin?: string): Promise<KeyMaterial>;
-    release(target: UnlockTarget, binding: Buffer, pin?: string): Promise<Buffer>;
+    arm(target: UnlockTarget, confirm: boolean, pin?: Buffer): Promise<KeyMaterial>;
+    release(target: UnlockTarget, binding: Buffer, pin?: Buffer): Promise<Buffer>;
     retire(account: string): Promise<void>;
     remove(target: UnlockTarget): Promise<void>;
 }

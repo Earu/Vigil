@@ -1,6 +1,8 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { IElectronAPI } from '../src/types/electron'
 
+const utf8OrNone = (text: string | undefined) => typeof text === 'string' ? new TextEncoder().encode(text) : undefined
+
 const api: IElectronAPI = {
 	focusWindow: () => ipcRenderer.invoke('focus-window'),
 	minimizeWindow: () => ipcRenderer.invoke('minimize-window'),
@@ -47,11 +49,16 @@ const api: IElectronAPI = {
 	getTpmAccessGranted: () => ipcRenderer.invoke('get-tpm-access-granted'),
 	revokeTpmAccess: () => ipcRenderer.invoke('tpm-revoke-access'),
 	getTpmLockoutPlan: () => ipcRenderer.invoke('tpm-lockout-plan'),
-	beginTpmLockout: (acceptLimits: boolean) => ipcRenderer.invoke('tpm-begin-lockout', acceptLimits),
+	// The TPM recovery password crosses as bytes, which main wipes; it is
+	// decoded here only because the dialog has to show it
+	beginTpmLockout: (acceptLimits: boolean) => ipcRenderer.invoke('tpm-begin-lockout', acceptLimits)
+		.then(result => result.success ? { ...result, password: new TextDecoder().decode(result.password) } : result),
 	cancelTpmLockout: () => ipcRenderer.invoke('tpm-cancel-lockout'),
-	applyTpmLockout: (typed: string) => ipcRenderer.invoke('tpm-apply-lockout', typed),
-	enableBiometrics: (dbPath, password, options) => ipcRenderer.invoke('enable-biometrics', dbPath, password, options),
-	getBiometricPassword: (dbPath, pin) => ipcRenderer.invoke('get-biometric-password', dbPath, pin),
+	applyTpmLockout: (typed: string) => ipcRenderer.invoke('tpm-apply-lockout', new TextEncoder().encode(typed)),
+	// The master password and the PIN cross as bytes, which main wipes once used
+	enableBiometrics: (dbPath, password, options) => ipcRenderer.invoke('enable-biometrics', dbPath, new TextEncoder().encode(password),
+		options?.pin === undefined ? options : { ...options, pin: new TextEncoder().encode(options.pin) }),
+	getBiometricPassword: (dbPath, pin) => ipcRenderer.invoke('get-biometric-password', dbPath, pin === undefined ? undefined : new TextEncoder().encode(pin)),
 	hasBiometricsEnabled: (dbPath) => ipcRenderer.invoke('has-biometrics-enabled', dbPath),
 	disableBiometrics: (dbPath) => ipcRenderer.invoke('disable-biometrics', dbPath),
 	copySecret: (text: string, clearSeconds?: number) => ipcRenderer.invoke('copy-secret', text, clearSeconds),
@@ -87,10 +94,12 @@ const api: IElectronAPI = {
 	showNotification: (options) => ipcRenderer.invoke('show-notification', options),
 	reportVaultOpened: (filePath: string) => ipcRenderer.invoke('vault-opened', filePath),
 	reportVaultClosed: () => ipcRenderer.invoke('vault-closed'),
+	recycleRenderer: () => ipcRenderer.invoke('recycle-renderer'),
 	sshAgentStatus: () => ipcRenderer.invoke('ssh-agent-status'),
-	sshAgentInspectKey: (data, passphrase) => ipcRenderer.invoke('ssh-agent-inspect-key', data, passphrase),
-	sshAgentAddKey: (data, passphrase, options) => ipcRenderer.invoke('ssh-agent-add-key', data, passphrase, options),
-	sshAgentRemoveKey: (data, passphrase) => ipcRenderer.invoke('ssh-agent-remove-key', data, passphrase),
+	// Key passphrases cross as bytes, which main wipes along with the key file
+	sshAgentInspectKey: (data, passphrase) => ipcRenderer.invoke('ssh-agent-inspect-key', data, utf8OrNone(passphrase)),
+	sshAgentAddKey: (data, passphrase, options) => ipcRenderer.invoke('ssh-agent-add-key', data, utf8OrNone(passphrase), options),
+	sshAgentRemoveKey: (data, passphrase) => ipcRenderer.invoke('ssh-agent-remove-key', data, utf8OrNone(passphrase)),
 	qrCaptureScreens: () => ipcRenderer.invoke('qr-capture-screens'),
 	browserIntegrationRespond: (id: number, result: unknown) => ipcRenderer.send('browser-integration-response', { id, result }),
 	getBrowserIntegrationStatus: () => ipcRenderer.invoke('browser-integration-status'),
