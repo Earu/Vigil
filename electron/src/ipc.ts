@@ -86,6 +86,13 @@ export function setupIpcHandlers(): void {
     const isBytes = (value: unknown): boolean =>
         value instanceof ArrayBuffer || ArrayBuffer.isView(value);
 
+    const wipeBytes = (value: ArrayBuffer | ArrayBufferView): void => {
+        const bytes = value instanceof ArrayBuffer
+            ? new Uint8Array(value)
+            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        bytes.fill(0);
+    };
+
     // Crypto handlers. Serialized: the per-call memory cap means nothing if
     // N concurrent invokes each allocate up to it; one at a time bounds the
     // KDF's footprint to a single allocation. The cost of that is that every
@@ -111,9 +118,18 @@ export function setupIpcHandlers(): void {
         const run = argon2Chain.then(() => {
             if (abort.signal.aborted) throw abort.signal.reason;
             return hashPassword(password, salt, memory, iterations, length, parallelism, type, version, abort.signal);
+        }).then(hash => {
+            // Either key opens the vault with its file, and the main process
+            // can outlive the window (tray). The reply is serialized in a
+            // microtask once this resolves, so the output is wiped on the
+            // next turn, after it has been copied out. The native binding's
+            // own copies are freed unwiped and are out of reach from here
+            setImmediate(() => hash.fill(0));
+            return hash;
         }).finally(() => {
             clearTimeout(timer);
             if (!event.sender.isDestroyed()) event.sender.off('destroyed', onGone);
+            wipeBytes(password);
         });
         argon2Chain = run.catch(() => {});
         return run;

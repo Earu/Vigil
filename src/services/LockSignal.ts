@@ -18,6 +18,9 @@ export const LockSignal = {
     mark(): number {
         return requests;
     },
+    lockedSince(mark: number): boolean {
+        return requests !== mark;
+    },
     assertNoneSince(mark: number): void {
         if (requests !== mark) throw new LockedDuringUnlockError();
     },

@@ -48,7 +48,7 @@ vi.mock('../../electron/src/window', () => ({
     requestVaultFolderAccess: vi.fn(async () => ({ granted: false })),
 }));
 
-vi.mock('../../electron/src/crypto', () => ({ hashPassword: vi.fn() }));
+vi.mock('../../electron/src/crypto', () => ({ hashPassword: vi.fn(async () => new Uint8Array(32)) }));
 
 vi.mock('../../electron/src/utils', () => ({
     openExternal: vi.fn(),

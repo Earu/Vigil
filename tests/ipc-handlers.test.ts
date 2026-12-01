@@ -636,10 +636,11 @@ describe('argon2 serialization', () => {
     const argon2 = () => handlers.get('argon2')!;
     const buf = new ArrayBuffer(8);
     const args = [buf, buf, 65536, 3, 32, 4, 2, 19] as const;
+    const key = () => new Uint8Array([1, 2, 3, 4]);
 
     it('does not start the second hash until the first resolves', async () => {
-        const first = deferred<string>();
-        const second = deferred<string>();
+        const first = deferred<Uint8Array>();
+        const second = deferred<Uint8Array>();
         hashPassword
             .mockImplementationOnce(() => first.promise as never)
             .mockImplementationOnce(() => second.promise as never);
@@ -649,18 +650,20 @@ describe('argon2 serialization', () => {
         await flush();
         expect(hashPassword).toHaveBeenCalledTimes(1);
 
-        first.resolve('key-1');
+        const key1 = key();
+        first.resolve(key1);
         await flush();
         expect(hashPassword).toHaveBeenCalledTimes(2);
 
-        second.resolve('key-2');
-        expect(await p1).toBe('key-1');
-        expect(await p2).toBe('key-2');
+        const key2 = key();
+        second.resolve(key2);
+        expect(await p1).toBe(key1);
+        expect(await p2).toBe(key2);
     });
 
     it('keeps the chain alive after a failed hash', async () => {
-        const first = deferred<string>();
-        const second = deferred<string>();
+        const first = deferred<Uint8Array>();
+        const second = deferred<Uint8Array>();
         hashPassword
             .mockImplementationOnce(() => first.promise as never)
             .mockImplementationOnce(() => second.promise as never);
@@ -672,12 +675,35 @@ describe('argon2 serialization', () => {
 
         await flush();
         expect(hashPassword).toHaveBeenCalledTimes(2);
-        second.resolve('key-2');
-        expect(await p2).toBe('key-2');
+        const key2 = key();
+        second.resolve(key2);
+        expect(await p2).toBe(key2);
+    });
+
+    it('hands the key back intact and wipes it on the next turn', async () => {
+        const derived = key();
+        hashPassword.mockResolvedValueOnce(derived as never);
+        const handled = argon2()(makeEvent(), ...args).then((result: Uint8Array) => [...result]);
+        expect(await handled).toEqual([1, 2, 3, 4]);
+        await flush();
+        expect([...derived]).toEqual([0, 0, 0, 0]);
+    });
+
+    it('wipes the password it was sent, whether the hash succeeds or fails', async () => {
+        const ok = new Uint8Array([9, 9, 9, 9]).buffer;
+        hashPassword.mockResolvedValueOnce(key() as never);
+        await argon2()(makeEvent(), ok, buf, 65536, 3, 32, 4, 2, 19);
+        expect([...new Uint8Array(ok)]).toEqual([0, 0, 0, 0]);
+
+        const failed = new Uint8Array([8, 8, 8, 8, 8, 8]);
+        const view = failed.subarray(1, 5);
+        hashPassword.mockRejectedValueOnce(new Error('wrong parameters'));
+        await expect(argon2()(makeEvent(), view, buf, 65536, 3, 32, 4, 2, 19)).rejects.toThrow('wrong parameters');
+        expect([...failed]).toEqual([8, 0, 0, 0, 0, 8]);
     });
 
     it('drops a queued call when its window is destroyed', async () => {
-        const first = deferred<string>();
+        const first = deferred<Uint8Array>();
         hashPassword.mockImplementationOnce(() => first.promise as never);
 
         const running = makeEvent();
@@ -692,10 +718,11 @@ describe('argon2 serialization', () => {
         expect(channel).toBe('destroyed');
         onGone();
 
-        first.resolve('key-1');
+        const key1 = key();
+        first.resolve(key1);
         await expect(p2).rejects.toThrow('The window that asked for this unlock was closed');
         expect(hashPassword).toHaveBeenCalledTimes(1);
-        expect(await p1).toBe('key-1');
+        expect(await p1).toBe(key1);
     });
 
     // hashPassword wraps both in new Uint8Array, which reads a number as a
@@ -712,10 +739,11 @@ describe('argon2 serialization', () => {
     });
 
     it('takes an ArrayBuffer or a view over one', async () => {
-        hashPassword.mockResolvedValue('key' as never);
-        expect(await argon2()(makeEvent(), buf, buf, 65536, 3, 32, 4, 2, 19)).toBe('key');
+        const derived = key();
+        hashPassword.mockResolvedValue(derived as never);
+        expect(await argon2()(makeEvent(), buf, buf, 65536, 3, 32, 4, 2, 19)).toBe(derived);
         const view = new Uint8Array(8);
-        expect(await argon2()(makeEvent(), view, view, 65536, 3, 32, 4, 2, 19)).toBe('key');
+        expect(await argon2()(makeEvent(), view, view, 65536, 3, 32, 4, 2, 19)).toBe(derived);
     });
 });
 

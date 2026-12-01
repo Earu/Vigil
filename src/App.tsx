@@ -12,7 +12,7 @@ import { FocusTooltip } from './components/FocusTooltip';
 import { AuthenticationView } from './components/Authentication/AuthenticationView';
 import { KeepassDatabaseService, KdfWeakness, PendingCredentialChange } from './services/KeepassDatabaseService';
 import { SshAgentService } from './services/SshAgentService';
-import { LockSignal } from './services/LockSignal';
+import { LockSignal, LockedDuringUnlockError } from './services/LockSignal';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { Settings } from './components/Settings/Settings';
 import { BreachCheckService } from './services/BreachCheckService';
@@ -451,6 +451,10 @@ function App() {
 	}, [kdbxDb]);
 
 	const handleDatabaseOpen = async (database: Database, kdbxDb: kdbxweb.Kdbx, showBreachReport?: boolean) => {
+		// A lock during the await below finds neither the state nor the ref
+		// set yet, so it only counts; this is where it gets acted on
+		const lockMark = LockSignal.mark();
+
 		// Ahead of the await below, not after it. The caller starts the breach
 		// sweep without waiting on this function, and the sweep reads caches
 		// that are sealed under a key derived from this vault. Deriving it one
@@ -478,6 +482,16 @@ function App() {
 				});
 				return;
 			}
+		}
+
+		if (LockSignal.lockedSince(lockMark)) {
+			void handleLock({ force: true });
+			(window as any).showToast?.({
+				message: new LockedDuringUnlockError().message,
+				type: 'warning',
+				duration: 4000
+			});
+			return;
 		}
 
 		setDatabase(database);
