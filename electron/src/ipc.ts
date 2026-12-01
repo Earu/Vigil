@@ -40,6 +40,8 @@ import {
 import { checkEmailBreaches, setHibpApiKey, hasHibpApiKey } from './hibp';
 import { fetchFavicon } from './favicon';
 import { isSupported as isContentProtectionSupported, isContentProtectionEnabled, setContentProtectionEnabled } from './content-protection';
+import { isTrayEnabled, setTrayEnabled } from './tray';
+import { getOpenAtLogin, isLoginItemSupported, setOpenAtLogin } from './login-item';
 import { listHardwareKeys, hardwareKeyChallenge, hardwareKeyPresent, yubicoDevicePresent } from './hardware-key';
 import { readAccounts as readOathAccounts, calculateCode as calculateOathCode, listKeys as listOathKeys, pushAccount as pushOathAccount, oathWorthOffering, PushRequest } from './yubikey-oath';
 import { BackupRequest, DEFAULT_BACKUP_OPTIONS, getBackupInfo, revealBackups, purgeBackups } from './backups';
@@ -598,6 +600,21 @@ export function setupIpcHandlers(): void {
 
     handle('set-content-protection', (_, enabled: boolean) => {
         return setContentProtectionEnabled(enabled);
+    });
+
+    handle('get-desktop-integration', async () => ({
+        tray: isTrayEnabled(),
+        openAtLogin: isLoginItemSupported() ? await getOpenAtLogin() : null,
+    }));
+
+    handle('set-tray-enabled', (_, enabled: unknown) => {
+        if (typeof enabled !== 'boolean') return { success: false, enabled: isTrayEnabled(), error: 'Invalid setting' };
+        return setTrayEnabled(enabled);
+    });
+
+    handle('set-open-at-login', async (_, enabled: unknown) => {
+        if (typeof enabled !== 'boolean') return { success: false, enabled: await getOpenAtLogin(), error: 'Invalid setting' };
+        return await setOpenAtLogin(enabled);
     });
 
     // Utility handlers

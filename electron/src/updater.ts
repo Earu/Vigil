@@ -2,6 +2,8 @@ import { app, BrowserWindow, net } from 'electron';
 import { handle } from './ipc-guard';
 import { autoUpdater, UpdateInfo } from 'electron-updater';
 import { channelFileName, parsePublicKey, releaseAssetUrl, verifyUpdateMetadata } from './update-signature';
+import { markQuitting } from './close-behaviour';
+import { runningAppImage } from './utils';
 
 export type UpdateStatus =
     | { state: 'disabled' }
@@ -47,7 +49,7 @@ function setStatus(next: UpdateStatus) {
 export function updatesSupported(): boolean {
     if (!app.isPackaged) return false;
     // Only the AppImage distribution is self-updatable on Linux
-    if (process.platform === 'linux' && !process.env.APPIMAGE) return false;
+    if (process.platform === 'linux' && !runningAppImage()) return false;
     return true;
 }
 
@@ -163,6 +165,7 @@ export function setupAutoUpdater(): void {
     handle('download-update', () => downloadUpdate());
     handle('install-update', () => {
         if (status.state === 'downloaded') {
+            markQuitting();
             autoUpdater.quitAndInstall();
         }
     });

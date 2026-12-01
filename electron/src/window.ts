@@ -10,6 +10,7 @@ import { watchVault, unwatchWindow, WatchDeps } from './vault-watcher';
 import { forgetNominations, nominateConflictCopy, probeVaultFolder, resolveVaultFile } from './conflict-copies';
 import { grantPath } from './path-authority';
 import { releaseWindow } from './ssh-agent';
+import { cancelQuit, isQuitting, shouldHideOnClose } from './close-behaviour';
 
 let pendingFileOpen: { data: Buffer, path: string } | null = null;
 
@@ -136,6 +137,26 @@ export function focusWindow(win: BrowserWindow): void {
     if (win.isMinimized()) win.restore();
     win.show();
     win.focus();
+}
+
+export function showHiddenWindows(): BrowserWindow[] {
+    const windows = BrowserWindow.getAllWindows().filter(win => !win.isDestroyed());
+    for (const win of windows) {
+        if (!win.isVisible()) win.show();
+    }
+    return windows;
+}
+
+export function revealWindows(): void {
+    const [first] = showHiddenWindows();
+    if (first) focusWindow(first);
+    else createWindow();
+}
+
+export function lockAllWindows(): void {
+    for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send('trigger-lock');
+    }
 }
 
 export function createWindow(startupFile?: string) {
@@ -265,9 +286,18 @@ export function createWindow(startupFile?: string) {
     // The dialog is async and 'close' is not, so the first close is cancelled
     // and a fresh one issued once the user has answered
     let closeConfirmed = false;
+    const hideToTray = () => {
+        win.hide();
+        win.webContents.send('trigger-lock');
+    };
     win.on('close', (event) => {
-        if (closeConfirmed || !unsavedChanges.has(win)) return;
+        const hide = shouldHideOnClose();
+        if (!hide && (closeConfirmed || !unsavedChanges.has(win))) return;
         event.preventDefault();
+        if (hide && !unsavedChanges.has(win)) {
+            hideToTray();
+            return;
+        }
         dialog.showMessageBox(win, {
             type: 'warning',
             buttons: ['Discard and close', 'Cancel'],
@@ -277,10 +307,18 @@ export function createWindow(startupFile?: string) {
             message: 'There are unsaved changes.',
             detail: 'Closing the window now discards them.'
         }).then(({ response }) => {
-            if (response !== 0 || win.isDestroyed()) return;
-            closeConfirmed = true;
+            if (response !== 0 || win.isDestroyed()) {
+                cancelQuit();
+                return;
+            }
             unsavedChanges.delete(win);
-            win.close();
+            if (hide) {
+                hideToTray();
+                return;
+            }
+            closeConfirmed = true;
+            if (isQuitting()) app.quit();
+            else win.close();
         }).catch(() => { /* the window went away while the dialog was up */ });
     });
 

@@ -1,5 +1,38 @@
 import { app, shell } from 'electron';
+import fs from 'fs';
 import path from 'path';
+
+const APPIMAGE_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0, 0, 0, 0, 0x41, 0x49, 0x02]);
+
+function hasAppImageMagic(file: string): boolean {
+    let fd: number | null = null;
+    try {
+        fd = fs.openSync(file, 'r');
+        const header = Buffer.alloc(APPIMAGE_MAGIC.length);
+        if (fs.readSync(fd, header, 0, header.length, 0) !== header.length) return false;
+        return header.subarray(0, 4).equals(APPIMAGE_MAGIC.subarray(0, 4))
+            && header.subarray(8).equals(APPIMAGE_MAGIC.subarray(8));
+    } catch {
+        return false;
+    } finally {
+        if (fd !== null) fs.closeSync(fd);
+    }
+}
+
+export function runningAppImage(): string | null {
+    if (process.platform !== 'linux') return null;
+    const image = process.env.APPIMAGE;
+    const mount = process.env.APPDIR;
+    if (!image || !mount || !path.isAbsolute(image) || !path.isAbsolute(mount)) return null;
+    try {
+        const relative = path.relative(fs.realpathSync(mount), fs.realpathSync(process.execPath));
+        if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+        if (!fs.statSync(image).isFile()) return null;
+    } catch {
+        return null;
+    }
+    return hasAppImageMagic(image) ? image : null;
+}
 
 // Whether this is a development checkout: the renderer served by Vite on
 // localhost under a relaxed CSP, dev tools open, native modules resolved
@@ -53,15 +86,12 @@ export function getPlatform(): string {
     return process.platform;
 }
 
-export function getAppIconPath(): string {
-    const platform = process.platform;
-    const baseDir = isDevBuild() ? process.cwd() : path.dirname(process.execPath);
+export function iconPath(name: string): string {
+    return app.isPackaged
+        ? path.join(process.resourcesPath, 'icons', name)
+        : path.join(process.cwd(), 'build', 'icons', name);
+}
 
-    if (platform === 'win32') {
-        return path.join(baseDir, 'build', 'icons', 'icon.ico');
-    } else if (platform === 'darwin') {
-        return path.join(baseDir, 'build', 'icons', 'icon.icns');
-    } else {
-        return path.join(baseDir, 'build', 'icons', 'icon_256x256.png');
-    }
+export function getAppIconPath(): string {
+    return iconPath(process.platform === 'win32' ? 'icon.ico' : 'icon_256x256.png');
 }

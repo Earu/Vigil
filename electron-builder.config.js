@@ -58,6 +58,11 @@ module.exports = {
             "from": "dist-electron",
             "to": "native",
             "filter": ["vigil_*.node"]
+        },
+        {
+            "from": "build/icons",
+            "to": "icons",
+            "filter": ["icon.ico", "icon_16x16.png", "icon_32x32.png", "icon_64x64.png", "icon_256x256.png"]
         }
     ],
     // Off: the prebuilt binaries are chosen, checked and copied by

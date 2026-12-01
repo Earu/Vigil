@@ -58,7 +58,12 @@ vi.mock('../electron/src/window', () => ({
     findVaultWindow: vi.fn(),
     findIdleWindow: vi.fn(),
     focusWindow: vi.fn(),
+    lockAllWindows: vi.fn(),
+    revealWindows: vi.fn(),
+    showHiddenWindows: vi.fn(),
 }));
+vi.mock('../electron/src/tray', () => ({ setupTray: vi.fn() }));
+vi.mock('../electron/src/login-item', () => ({ refreshLoginItem: vi.fn() }));
 vi.mock('../electron/src/ipc', () => ({ setupIpcHandlers: vi.fn() }));
 vi.mock('../electron/src/updater', () => ({ setupAutoUpdater: vi.fn() }));
 vi.mock('../electron/src/browser-integration', () => ({ setupBrowserIntegration: vi.fn() }));

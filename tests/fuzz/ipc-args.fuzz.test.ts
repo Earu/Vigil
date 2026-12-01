@@ -98,6 +98,17 @@ vi.mock('../../electron/src/content-protection', () => ({
     setContentProtectionEnabled: vi.fn(),
 }));
 
+vi.mock('../../electron/src/tray', () => ({
+    isTrayEnabled: vi.fn(() => false),
+    setTrayEnabled: vi.fn((enabled: boolean) => ({ success: true, enabled })),
+}));
+
+vi.mock('../../electron/src/login-item', () => ({
+    isLoginItemSupported: vi.fn(() => true),
+    getOpenAtLogin: vi.fn(() => false),
+    setOpenAtLogin: vi.fn((enabled: boolean) => ({ success: true, enabled })),
+}));
+
 vi.mock('../../electron/src/hardware-key', () => ({
     listHardwareKeys: vi.fn(async () => []),
     hardwareKeyChallenge: vi.fn(async () => ({ success: false })),

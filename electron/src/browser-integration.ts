@@ -967,5 +967,5 @@ export function setupBrowserIntegration(): void {
         installManifests();
     }
 
-    app.on('before-quit', () => stopServer());
+    app.on('will-quit', () => stopServer());
 }

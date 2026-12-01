@@ -2,7 +2,10 @@ import { app, BrowserWindow, powerMonitor, session } from 'electron';
 import { refuseDebugSwitches } from './src/launch-guard';
 import { registerAppScheme, installAppProtocol } from './src/app-protocol';
 import { isSmokeBoot, runSmokeBoot } from './src/smoke-boot';
-import { createWindow, findVaultWindow, findIdleWindow, focusWindow } from './src/window';
+import { createWindow, findVaultWindow, findIdleWindow, focusWindow, lockAllWindows, revealWindows, showHiddenWindows } from './src/window';
+import { markQuitting } from './src/close-behaviour';
+import { setupTray } from './src/tray';
+import { refreshLoginItem } from './src/login-item';
 import { setupIpcHandlers } from './src/ipc';
 import { setupAutoUpdater } from './src/updater';
 import { setupBrowserIntegration } from './src/browser-integration';
@@ -41,14 +44,6 @@ app.setPath('userData', path.join(app.getPath('appData'), 'Vigil'));
 // rather than an Electron default; before everything else, so setup failures
 // have somewhere to go
 setupLogging();
-
-function triggerLock() {
-    for (const window of BrowserWindow.getAllWindows()) {
-        if (!window.isDestroyed()) {
-            window.webContents.send('trigger-lock');
-        }
-    }
-}
 
 // One window per vault: focus the window that has the file, hand it to a
 // window sitting on the unlock screen, or spawn a fresh window for it
@@ -90,10 +85,7 @@ app.on('second-instance', (_event, argv) => {
         return;
     }
 
-    const mainWindow = BrowserWindow.getAllWindows()[0];
-    if (mainWindow && !mainWindow.isDestroyed()) {
-        focusWindow(mainWindow);
-    }
+    revealWindows();
 });
 
 // On X11 a transparent window created right at 'ready' can come up with an
@@ -137,12 +129,14 @@ app.whenReady().then(() => {
     setupIpcHandlers();
     setupAutoUpdater();
     setupBrowserIntegration();
+    setupTray();
+    void refreshLoginItem();
     spawnFirstWindow().then(win => {
         if (isSmokeBoot()) runSmokeBoot(win);
     });
 
     ["suspend", "lock-screen", "unlock-screen", "resume"].forEach(evName => {
-        powerMonitor.on(evName as any, triggerLock);
+        powerMonitor.on(evName as any, lockAllWindows);
     });
 });
 
@@ -164,6 +158,7 @@ app.whenReady().then(() => {
 const SSH_RELEASE_TIMEOUT_MS = 5000;
 
 app.on('before-quit', (event) => {
+    markQuitting();
     const clipboard = getPendingSecret() !== null;
     const sshKeys = hasKeysToRelease();
     if (!clipboard && !sshKeys) return;
@@ -191,6 +186,8 @@ app.on('window-all-closed', () => {
 app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
         createWindow();
+    } else {
+        showHiddenWindows();
     }
 });
 

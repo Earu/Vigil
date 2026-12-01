@@ -1,4 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 
 // The platform the module reads is process.platform, so each case sets it
 // before importing anything that branches on it
@@ -55,13 +58,43 @@ describe('macOS auto-updates', () => {
 });
 
 describe('other platforms', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vigil-appimage-'));
+    const image = path.join(dir, 'Vigil.AppImage');
+    const notImage = path.join(dir, 'Other.bin');
+    fs.writeFileSync(image, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0x41, 0x49, 0x02, 0]));
+    fs.writeFileSync(notImage, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0]));
+    const ownMount = path.dirname(fs.realpathSync(process.execPath));
+
+    afterEach(() => {
+        delete process.env.APPIMAGE;
+        delete process.env.APPDIR;
+    });
+
     it('leaves Linux updates to the AppImage build', () => {
         setPlatform('linux');
-        delete process.env.APPIMAGE;
         expect(updatesSupported()).toBe(false);
-        process.env.APPIMAGE = '/tmp/Vigil.AppImage';
+        process.env.APPIMAGE = image;
+        process.env.APPDIR = ownMount;
         expect(updatesSupported()).toBe(true);
-        delete process.env.APPIMAGE;
+    });
+
+    it('ignores an APPIMAGE inherited from another AppImage', () => {
+        setPlatform('linux');
+        process.env.APPIMAGE = image;
+        expect(updatesSupported()).toBe(false);
+        process.env.APPDIR = dir;
+        expect(updatesSupported()).toBe(false);
+    });
+
+    it('ignores an APPIMAGE that is not an AppImage', () => {
+        setPlatform('linux');
+        process.env.APPDIR = ownMount;
+        process.env.APPIMAGE = notImage;
+        expect(updatesSupported()).toBe(false);
+        process.env.APPIMAGE = path.join(dir, 'missing.AppImage');
+        expect(updatesSupported()).toBe(false);
+        process.env.APPIMAGE = 'Vigil.AppImage';
+        expect(updatesSupported()).toBe(false);
     });
 });
 

@@ -209,6 +209,9 @@ export interface IElectronAPI {
 	clearClipboard: () => Promise<{ success: boolean; error?: string }>;
 	getContentProtection: () => Promise<{ supported: boolean; enabled: boolean }>;
 	setContentProtection: (enabled: boolean) => Promise<{ success: boolean; enabled: boolean; error?: string }>;
+	getDesktopIntegration: () => Promise<{ tray: boolean; openAtLogin: boolean | null }>;
+	setTrayEnabled: (enabled: boolean) => Promise<{ success: boolean; enabled: boolean; error?: string }>;
+	setOpenAtLogin: (enabled: boolean) => Promise<{ success: boolean; enabled: boolean; error?: string }>;
 	argon2: (password: ArrayBuffer, salt: ArrayBuffer, memory: number, iterations: number, length: number, parallelism: number, type: number, version: number) => Promise<ArrayBuffer>;
 	openExternal: (url: string) => Promise<{ success: boolean; error?: string }>;
 	// Returns the zoom level now in effect

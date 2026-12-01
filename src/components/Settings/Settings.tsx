@@ -103,6 +103,8 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
     const [browserIntegration, setBrowserIntegration] = useState<{ supported: boolean; enabled: boolean; running: boolean } | null>(null);
     const [browserAssociations, setBrowserAssociations] = useState<Array<{ name: string; key: string }>>([]);
     const [contentProtection, setContentProtection] = useState<{ supported: boolean; enabled: boolean } | null>(null);
+    const [desktop, setDesktop] = useState<{ tray: boolean; openAtLogin: boolean | null } | null>(null);
+    const [isMac, setIsMac] = useState(false);
     // null until loaded, so the toggle never flashes a wrong default
     const [biometricsRestartLock, setBiometricsRestartLock] = useState<boolean | null>(null);
     // What the platform calls its biometric check, and null when this machine
@@ -166,6 +168,8 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
             .then(status => setBrowserIntegration({ supported: status.supported, enabled: status.enabled, running: status.running }))
             .catch(() => {});
         window.electron.getContentProtection().then(setContentProtection).catch(() => {});
+        window.electron.getDesktopIntegration?.().then(setDesktop).catch(() => {});
+        window.electron.getPlatform().then(platform => setIsMac(platform === 'darwin')).catch(() => {});
         window.electron.sshAgentStatus?.().then(setSshAgent).catch(() => {});
         window.electron.getBiometricsConfig?.()
             .then(config => setBiometricsRestartLock(config.requirePasswordAfterRestart))
@@ -260,6 +264,17 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
         const result = await window.electron.setBiometricsConfig({ requirePasswordAfterRestart: enabled });
         if (!result.success) {
             setBiometricsRestartLock(!enabled);
+            (window as any).showToast?.({ message: result.error || 'Failed to change the setting', type: 'error', duration: 5000 });
+        }
+    };
+
+    const handleDesktopToggle = async (key: 'tray' | 'openAtLogin', enabled: boolean) => {
+        if (!window.electron || !desktop) return;
+        const result = key === 'tray'
+            ? await window.electron.setTrayEnabled(enabled)
+            : await window.electron.setOpenAtLogin(enabled);
+        setDesktop(current => current && { ...current, [key]: result.enabled });
+        if (!result.success) {
             (window as any).showToast?.({ message: result.error || 'Failed to change the setting', type: 'error', duration: 5000 });
         }
     };
@@ -552,6 +567,34 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
                                     </SettingRow>
                                 </div>
                             </section>
+
+                            {desktop && (
+                                <section className="setting-group">
+                                    <h3>System</h3>
+                                    <div className="setting-card">
+                                        <SettingRow
+                                            label={`Keep running in the ${isMac ? 'menu bar' : 'tray'} when closed`}
+                                            htmlFor="close-to-tray"
+                                            help={`Closing the window locks the vault. Quit from the ${isMac ? 'menu bar' : 'tray'} icon.`}
+                                        >
+                                            <Toggle
+                                                id="close-to-tray"
+                                                checked={desktop.tray}
+                                                onChange={(checked) => handleDesktopToggle('tray', checked)}
+                                            />
+                                        </SettingRow>
+                                        {desktop.openAtLogin !== null && (
+                                            <SettingRow label="Start Vigil when you log in" htmlFor="open-at-login">
+                                                <Toggle
+                                                    id="open-at-login"
+                                                    checked={desktop.openAtLogin}
+                                                    onChange={(checked) => handleDesktopToggle('openAtLogin', checked)}
+                                                />
+                                            </SettingRow>
+                                        )}
+                                    </div>
+                                </section>
+                            )}
 
                             {kdbxDb && (
                                 <section className="setting-group">
