@@ -17,6 +17,6 @@ export function isQuitting(): boolean {
     return quitting;
 }
 
-export function shouldHideOnClose(): boolean {
+export function keepsRunningWithoutWindows(): boolean {
     return keepInTray && !quitting;
 }

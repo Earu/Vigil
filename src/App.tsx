@@ -12,6 +12,7 @@ import { FocusTooltip } from './components/FocusTooltip';
 import { AuthenticationView } from './components/Authentication/AuthenticationView';
 import { KeepassDatabaseService, KdfWeakness, PendingCredentialChange } from './services/KeepassDatabaseService';
 import { SshAgentService } from './services/SshAgentService';
+import { LockSignal } from './services/LockSignal';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { Settings } from './components/Settings/Settings';
 import { BreachCheckService } from './services/BreachCheckService';
@@ -143,7 +144,11 @@ function App() {
 
 	useEffect(() => {
 		const handleLockEvent = () => {
-			if (database) {
+			LockSignal.note();
+			// The ref as well as the state: a lock landing between an unlock
+			// and the re-render that re-subscribes this handler would otherwise
+			// see the null of the previous render and lock nothing
+			if (database || kdbxDbRef.current) {
 				// Power events and the browser extension's lock-database: nobody
 				// is necessarily at the screen to answer a prompt, and a lock
 				// that waits on one is a lock that never happens

@@ -2,8 +2,8 @@ import { app, BrowserWindow, powerMonitor, session } from 'electron';
 import { refuseDebugSwitches } from './src/launch-guard';
 import { registerAppScheme, installAppProtocol } from './src/app-protocol';
 import { isSmokeBoot, runSmokeBoot } from './src/smoke-boot';
-import { createWindow, findVaultWindow, findIdleWindow, focusWindow, lockAllWindows, revealWindows, showHiddenWindows } from './src/window';
-import { markQuitting } from './src/close-behaviour';
+import { createWindow, findVaultWindow, findIdleWindow, focusWindow, lockAllWindows, revealWindows } from './src/window';
+import { keepsRunningWithoutWindows, markQuitting } from './src/close-behaviour';
 import { setupTray } from './src/tray';
 import { refreshLoginItem } from './src/login-item';
 import { setupIpcHandlers } from './src/ipc';
@@ -177,17 +177,16 @@ app.on('before-quit', (event) => {
     Promise.allSettled(work).finally(() => app.quit());
 });
 
+// The tray setting alone decides, the same on every platform. With it on,
+// closing destroys the window (its renderer and whatever vault it held) and
+// the app lives on in the tray, which opens a fresh window
 app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
-        app.quit();
-    }
+    if (!keepsRunningWithoutWindows()) app.quit();
 });
 
 app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
         createWindow();
-    } else {
-        showHiddenWindows();
     }
 });
 

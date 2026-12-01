@@ -2,7 +2,7 @@ import { app, Menu, nativeImage, NativeImage, Tray } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { setKeepInTray } from './close-behaviour';
-import { revealWindows, showHiddenWindows } from './window';
+import { revealWindows } from './window';
 import { iconPath } from './utils';
 
 const configFile = () => path.join(app.getPath('userData'), 'tray.json');
@@ -13,7 +13,7 @@ export function isTrayEnabled(): boolean {
     try {
         return JSON.parse(fs.readFileSync(configFile(), 'utf8')).enabled === true;
     } catch {
-        return false;
+        return process.platform === 'darwin';
     }
 }
 
@@ -50,7 +50,6 @@ function destroyTray(): void {
     setKeepInTray(false);
     tray?.destroy();
     tray = null;
-    showHiddenWindows();
 }
 
 export function setupTray(): void {

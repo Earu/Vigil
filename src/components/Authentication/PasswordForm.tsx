@@ -21,6 +21,7 @@ import {
     rememberedKeyMaterial
 } from '../../services/VaultCredentials';
 import { HaveIBeenPwnedService } from '../../services/HaveIBeenPwnedService';
+import { LockSignal, LockedDuringUnlockError } from '../../services/LockSignal';
 
 interface PasswordFormProps {
     selectedFile: File | null;
@@ -149,6 +150,7 @@ export const PasswordForm = ({
     };
 
     const unlockError = (err: unknown): string => {
+        if (err instanceof LockedDuringUnlockError) return err.message;
         if (err instanceof Error && err.message === 'KEYFILE_READ_FAILED') {
             return `Failed to read key file ${keyFile?.path}; select it again to restore access`;
         }
@@ -346,6 +348,7 @@ export const PasswordForm = ({
 
         setIsLoading(true);
         setError('');
+        const lockMark = LockSignal.mark();
 
         try {
             const biometricResult = await window.electron.getBiometricPassword(databasePath, usingPin ? pin : undefined);
@@ -382,6 +385,7 @@ export const PasswordForm = ({
             const bytes = new Uint8Array(result.data.buffer).buffer;
             KeepassDatabaseService.assertKdfOpenable(bytes);
             const db = await kdbxweb.Kdbx.load(bytes, credentials);
+            LockSignal.assertNoneSince(lockMark);
 
             const database = KeepassDatabaseService.convertKdbxToDatabase(db);
             KeepassDatabaseService.setPath(databasePath, new Uint8Array(result.data));
@@ -392,6 +396,10 @@ export const PasswordForm = ({
             await window.electron.saveLastDatabasePath(databasePath);
         } catch (err) {
             console.error('Failed to unlock database with biometrics:', err);
+            if (err instanceof LockedDuringUnlockError) {
+                setError(err.message);
+                return;
+            }
             if (!isBiometricsEnabled) {
                 setError('Biometric authentication failed');
             }
@@ -562,6 +570,7 @@ export const PasswordForm = ({
 
         setIsLoading(true);
         setError('');
+        const lockMark = LockSignal.mark();
 
         try {
             let fileBuffer: ArrayBuffer;
@@ -592,6 +601,7 @@ export const PasswordForm = ({
             const bytes = new Uint8Array(fileBuffer).buffer;
             KeepassDatabaseService.assertKdfOpenable(bytes);
             const db = await kdbxweb.Kdbx.load(bytes, credentials);
+            LockSignal.assertNoneSince(lockMark);
 
             const database = KeepassDatabaseService.convertKdbxToDatabase(db);
             rememberKeyFile(databasePath);
@@ -650,6 +660,7 @@ export const PasswordForm = ({
 
         setIsLoading(true);
         setError('');
+        const lockMark = LockSignal.mark();
 
         try {
             const credentials = await buildCredentials(password);
@@ -688,6 +699,7 @@ export const PasswordForm = ({
                 rememberKeyFile(result.filePath);
             }
 
+            LockSignal.assertNoneSince(lockMark);
             onDatabaseOpen(KeepassDatabaseService.convertKdbxToDatabase(db), db);
         } catch (err) {
             console.error('Failed to create database:', err);

@@ -10,7 +10,7 @@ import { watchVault, unwatchWindow, WatchDeps } from './vault-watcher';
 import { forgetNominations, nominateConflictCopy, probeVaultFolder, resolveVaultFile } from './conflict-copies';
 import { grantPath } from './path-authority';
 import { releaseWindow } from './ssh-agent';
-import { cancelQuit, isQuitting, shouldHideOnClose } from './close-behaviour';
+import { cancelQuit, isQuitting } from './close-behaviour';
 
 let pendingFileOpen: { data: Buffer, path: string } | null = null;
 
@@ -139,16 +139,8 @@ export function focusWindow(win: BrowserWindow): void {
     win.focus();
 }
 
-export function showHiddenWindows(): BrowserWindow[] {
-    const windows = BrowserWindow.getAllWindows().filter(win => !win.isDestroyed());
-    for (const win of windows) {
-        if (!win.isVisible()) win.show();
-    }
-    return windows;
-}
-
 export function revealWindows(): void {
-    const [first] = showHiddenWindows();
+    const first = BrowserWindow.getAllWindows().find(win => !win.isDestroyed());
     if (first) focusWindow(first);
     else createWindow();
 }
@@ -286,18 +278,9 @@ export function createWindow(startupFile?: string) {
     // The dialog is async and 'close' is not, so the first close is cancelled
     // and a fresh one issued once the user has answered
     let closeConfirmed = false;
-    const hideToTray = () => {
-        win.hide();
-        win.webContents.send('trigger-lock');
-    };
     win.on('close', (event) => {
-        const hide = shouldHideOnClose();
-        if (!hide && (closeConfirmed || !unsavedChanges.has(win))) return;
+        if (closeConfirmed || !unsavedChanges.has(win)) return;
         event.preventDefault();
-        if (hide && !unsavedChanges.has(win)) {
-            hideToTray();
-            return;
-        }
         dialog.showMessageBox(win, {
             type: 'warning',
             buttons: ['Discard and close', 'Cancel'],
@@ -312,10 +295,6 @@ export function createWindow(startupFile?: string) {
                 return;
             }
             unsavedChanges.delete(win);
-            if (hide) {
-                hideToTray();
-                return;
-            }
             closeConfirmed = true;
             if (isQuitting()) app.quit();
             else win.close();

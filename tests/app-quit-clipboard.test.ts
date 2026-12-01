@@ -60,7 +60,6 @@ vi.mock('../electron/src/window', () => ({
     focusWindow: vi.fn(),
     lockAllWindows: vi.fn(),
     revealWindows: vi.fn(),
-    showHiddenWindows: vi.fn(),
 }));
 vi.mock('../electron/src/tray', () => ({ setupTray: vi.fn() }));
 vi.mock('../electron/src/login-item', () => ({ refreshLoginItem: vi.fn() }));
@@ -191,5 +190,38 @@ describe('clipboard on quit', () => {
         expect(quit).not.toHaveBeenCalled();
         expect(board).toBe('a shopping list');
         expect(clears).toBe(0);
+    });
+});
+
+describe('last window closed', () => {
+    // The tray setting alone decides whether the app outlives its last
+    // window, the same on every platform
+    const closeLast = async (platform: string, tray: boolean, quitting = false) => {
+        const original = process.platform;
+        Object.defineProperty(process, 'platform', { value: platform });
+        try {
+            await boot();
+            const behaviour = await import('../electron/src/close-behaviour');
+            behaviour.setKeepInTray(tray);
+            if (quitting) behaviour.markQuitting();
+            appHandlers['window-all-closed'][0]({ preventDefault: vi.fn() });
+        } finally {
+            Object.defineProperty(process, 'platform', { value: original });
+        }
+    };
+
+    it.each(['darwin', 'linux', 'win32'])('quits on %s with the tray off', async (platform) => {
+        await closeLast(platform, false);
+        expect(quit).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['darwin', 'linux', 'win32'])('keeps running on %s with the tray on', async (platform) => {
+        await closeLast(platform, true);
+        expect(quit).not.toHaveBeenCalled();
+    });
+
+    it('finishes a quit that is already under way with the tray on', async () => {
+        await closeLast('linux', true, true);
+        expect(quit).toHaveBeenCalledTimes(1);
     });
 });
