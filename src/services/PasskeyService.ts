@@ -17,6 +17,8 @@ export const PASSKEY_ATTRIBUTES = {
     userHandle: 'KPEX_PASSKEY_USER_HANDLE',
     // Written by StrongBox instead of credentialId; read for compatibility
     generatedUserId: 'KPEX_PASSKEY_GENERATED_USER_ID',
+    flagBe: 'KPEX_PASSKEY_FLAG_BE',
+    flagBs: 'KPEX_PASSKEY_FLAG_BS',
 } as const;
 
 export const PASSKEYS_GROUP_NAME = 'KeePassXC-Browser Passkeys';
@@ -163,22 +165,37 @@ export const cbor = {
 const sha256 = async (data: Uint8Array): Promise<Uint8Array> =>
     new Uint8Array(await crypto.subtle.digest('SHA-256', data.slice().buffer));
 
-// UP (bit 0) + UV (bit 2), AT (bit 6) when attested credential data follows
-const flagsByte = (attestedData: boolean): number => 0x01 | 0x04 | (attestedData ? 0x40 : 0);
+// Backup eligibility and state, per credential. KeePassXC sets both on every
+// new passkey and records them in the entry; an entry without the attributes
+// predates that and is asserted with both set, as KeePassXC asserts it. macOS
+// refuses a provider's credential without them
+export interface BackupFlags {
+    eligible: boolean;
+    state: boolean;
+}
+
+const NEW_PASSKEY_BACKUP: BackupFlags = { eligible: true, state: true };
+
+// UP (bit 0), UV (bit 2), BE (bit 3), BS (bit 4), AT (bit 6) when attested
+// credential data follows. The browser extension path always claims UV, as
+// KeePassXC does; the provider extension claims it only after Touch ID or
+// the device password
+const flagsByte = (attestedData: boolean, backup: BackupFlags, verified: boolean): number =>
+    0x01 | (verified ? 0x04 : 0) | (backup.eligible ? 0x08 : 0) | (backup.state ? 0x10 : 0) | (attestedData ? 0x40 : 0);
 
 const ZERO_COUNTER = new Uint8Array([0, 0, 0, 0]);
 
-async function buildAuthenticatorData(rpId: string): Promise<Uint8Array> {
+async function buildAuthenticatorData(rpId: string, backup: BackupFlags, verified: boolean): Promise<Uint8Array> {
     const rpIdHash = await sha256(new TextEncoder().encode(rpId));
-    return concat(rpIdHash, new Uint8Array([flagsByte(false)]), ZERO_COUNTER);
+    return concat(rpIdHash, new Uint8Array([flagsByte(false, backup, verified)]), ZERO_COUNTER);
 }
 
 async function buildAttestedAuthenticatorData(
-    rpId: string, credentialId: Uint8Array, cosePublicKey: Uint8Array
+    rpId: string, credentialId: Uint8Array, cosePublicKey: Uint8Array, verified: boolean
 ): Promise<Uint8Array> {
     const rpIdHash = await sha256(new TextEncoder().encode(rpId));
     const credLength = new Uint8Array([credentialId.length >> 8, credentialId.length & 0xff]);
-    return concat(rpIdHash, new Uint8Array([flagsByte(true)]), ZERO_COUNTER,
+    return concat(rpIdHash, new Uint8Array([flagsByte(true, NEW_PASSKEY_BACKUP, verified)]), ZERO_COUNTER,
         hexToBytes(AAGUID_HEX), credLength, credentialId, cosePublicKey);
 }
 
@@ -285,8 +302,7 @@ async function importPrivateKey(pem: string): Promise<{ key: CryptoKey; alg: num
     return { key, alg: EDDSA };
 }
 
-async function signWebAuthn(pem: string, authData: Uint8Array, clientDataJson: Uint8Array): Promise<Uint8Array> {
-    const clientDataHash = await sha256(clientDataJson);
+async function signWebAuthn(pem: string, authData: Uint8Array, clientDataHash: Uint8Array): Promise<Uint8Array> {
     const toSign = concat(authData, clientDataHash).slice().buffer;
     const { key, alg } = await importPrivateKey(pem);
     if (alg === ES256) {
@@ -386,6 +402,114 @@ export function originAllowed(origin: string, allowLocalhost: boolean): boolean 
     return host === 'localhost' || (host?.endsWith('.localhost') ?? false);
 }
 
+// ---- requests from the macOS passkey provider extension ----
+
+// The extension forwards what macOS hands it: the browser has already
+// checked the rpId against the page's origin and hashed the client data, so
+// there is no origin or challenge here. What arrives is still parsed as
+// hostile, since the parse is the last thing between a malformed message and
+// a signature
+
+export interface ProviderGetRequest {
+    kind: 'get';
+    rpId: string;
+    clientDataHash: Uint8Array;
+    // Whether the extension ran Touch ID or the device password
+    userVerified: boolean;
+    // base64url, as credential ids are stored
+    allowCredentials: string[];
+}
+
+export interface ProviderRegisterRequest {
+    kind: 'register';
+    rpId: string;
+    clientDataHash: Uint8Array;
+    userVerified: boolean;
+    userName: string;
+    userHandle: Uint8Array;
+    algorithms: number[];
+    excludeCredentials: string[];
+}
+
+export type ProviderRequest = ProviderGetRequest | ProviderRegisterRequest;
+
+const MAX_CREDENTIAL_LIST = 64;
+const MAX_CREDENTIAL_ID_BYTES = 1023;
+const MAX_ALGORITHMS = 16;
+const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+const decodeBase64 = (value: unknown, maxBytes: number): Uint8Array | null => {
+    if (typeof value !== 'string' || value.length > Math.ceil(maxBytes / 3) * 4 || !BASE64.test(value)) return null;
+    const bytes = Uint8Array.from(atob(value), c => c.charCodeAt(0));
+    return bytes.length <= maxBytes ? bytes : null;
+};
+
+const credentialIds = (value: unknown): string[] | null => {
+    if (value === undefined) return [];
+    if (!Array.isArray(value) || value.length > MAX_CREDENTIAL_LIST) return null;
+    const ids: string[] = [];
+    for (const item of value) {
+        const bytes = decodeBase64(item, MAX_CREDENTIAL_ID_BYTES);
+        if (!bytes || bytes.length === 0) return null;
+        ids.push(b64urlEncode(bytes));
+    }
+    return ids;
+};
+
+async function providerRpId(value: unknown, allowLocalhost: boolean): Promise<string | null> {
+    if (typeof value !== 'string') return null;
+    const rpId = value.toLowerCase();
+    if (rpId.length === 0 || rpId.length > MAX_HOST_CHARS || !rpId.split('.').every(label => HOST_LABEL.test(label))) {
+        return null;
+    }
+    if (rpId === 'localhost' || rpId.endsWith('.localhost')) return allowLocalhost ? rpId : null;
+    const { parse } = await loadSuffixList();
+    if (parse(rpId).isIp || await isPublicSuffix(rpId)) return null;
+    return rpId;
+}
+
+export async function parseProviderRequest(
+    action: string,
+    raw: unknown,
+    opts: { allowLocalhost?: boolean } = {},
+): Promise<ProviderRequest | null> {
+    if (!raw || typeof raw !== 'object') return null;
+    const message = raw as Record<string, unknown>;
+    const rpId = await providerRpId(message.rpId, opts.allowLocalhost ?? false);
+    const clientDataHash = decodeBase64(message.clientDataHash, 32);
+    if (!rpId || !clientDataHash || clientDataHash.length !== 32) return null;
+    const userVerified = message.userVerified === true;
+
+    if (action === 'provider-passkey-get') {
+        const allowCredentials = credentialIds(message.allowCredentials);
+        return allowCredentials ? { kind: 'get', rpId, clientDataHash, userVerified, allowCredentials } : null;
+    }
+    if (action === 'provider-passkey-register') {
+        const userHandle = decodeBase64(message.userHandle, 64);
+        const excludeCredentials = credentialIds(message.excludeCredentials);
+        const algorithms = message.algorithms;
+        if (!userHandle || userHandle.length === 0 || !excludeCredentials) return null;
+        if (!Array.isArray(algorithms) || algorithms.length > MAX_ALGORITHMS || !algorithms.every(Number.isSafeInteger)) {
+            return null;
+        }
+        return {
+            kind: 'register', rpId, clientDataHash, userVerified, userHandle, algorithms, excludeCredentials,
+            userName: displayText(message.userName),
+        };
+    }
+    return null;
+}
+
+// Stored ids and handles are base64url; the extension takes standard base64
+const storedToBase64 = (value: string): string => {
+    try {
+        return base64(b64urlDecode(value));
+    } catch {
+        return '';
+    }
+};
+
 // ---- entry handling ----
 
 export interface PasskeyEntryInfo {
@@ -402,6 +526,18 @@ const attr = (entry: kdbxweb.KdbxEntry, name: string): string => {
     if (value === undefined) return '';
     return value instanceof kdbxweb.ProtectedValue ? value.getText() : String(value);
 };
+
+// KeePassXC's reading: "1" or "true" when present, set when absent
+const flagAttr = (entry: kdbxweb.KdbxEntry, name: string): boolean => {
+    if (!entry.fields.has(name)) return true;
+    const value = attr(entry, name);
+    return value === '1' || value === 'true';
+};
+
+const backupFlags = (entry: kdbxweb.KdbxEntry): BackupFlags => ({
+    eligible: flagAttr(entry, PASSKEY_ATTRIBUTES.flagBe),
+    state: flagAttr(entry, PASSKEY_ATTRIBUTES.flagBs),
+});
 
 function* allEntries(group: kdbxweb.KdbxGroup, recycleBinUuid?: string): Generator<kdbxweb.KdbxEntry> {
     if (recycleBinUuid && group.uuid.id === recycleBinUuid) return;
@@ -477,6 +613,54 @@ export class PasskeyService {
         return null;
     }
 
+    // An existing entry for the same account is overwritten in place, with
+    // its previous state pushed to history; otherwise a new entry goes into
+    // the passkeys group, created if missing
+    private static writePasskey(kdbxDb: kdbxweb.Kdbx, passkey: {
+        updatable?: kdbxweb.KdbxEntry;
+        groupName?: string;
+        title: string;
+        url: string;
+        username: string;
+        credentialIdB64: string;
+        privateKeyPem: string;
+        rpId: string;
+        userHandle: string;
+    }): void {
+        let entry: kdbxweb.KdbxEntry;
+        if (passkey.updatable) {
+            entry = passkey.updatable;
+            entry.pushHistory();
+            // Values rewritten outside any UI model: a save from a model
+            // built before this write must not push them back
+            KeepassDatabaseService.registerUnmodeledEdits([entry.uuid.toString()]);
+        } else {
+            const root = kdbxDb.getDefaultGroup();
+            const name = passkey.groupName || PASSKEYS_GROUP_NAME;
+            let group = root.groups.find(g => g.name === name);
+            if (!group) {
+                group = kdbxDb.createGroup(root, name);
+                KeepassDatabaseService.registerUnmodeledUuids([group.uuid.toString()]);
+            }
+            entry = kdbxDb.createEntry(group);
+            // Created outside any UI model: without this a save from a
+            // model built before this write would tombstone the passkey
+            KeepassDatabaseService.registerUnmodeledUuids([entry.uuid.toString()]);
+            entry.fields.set('Title', passkey.title);
+            entry.fields.set('UserName', passkey.username);
+            entry.fields.set('URL', passkey.url);
+        }
+        entry.fields.set(PASSKEY_ATTRIBUTES.username, passkey.username);
+        entry.fields.set(PASSKEY_ATTRIBUTES.credentialId, kdbxweb.ProtectedValue.fromString(passkey.credentialIdB64));
+        entry.fields.set(PASSKEY_ATTRIBUTES.privateKeyPem, kdbxweb.ProtectedValue.fromString(passkey.privateKeyPem));
+        entry.fields.set(PASSKEY_ATTRIBUTES.relyingParty, passkey.rpId);
+        entry.fields.set(PASSKEY_ATTRIBUTES.userHandle, kdbxweb.ProtectedValue.fromString(passkey.userHandle));
+        entry.fields.set(PASSKEY_ATTRIBUTES.flagBe, NEW_PASSKEY_BACKUP.eligible ? '1' : '0');
+        entry.fields.set(PASSKEY_ATTRIBUTES.flagBs, NEW_PASSKEY_BACKUP.state ? '1' : '0');
+        if (!entry.tags.includes('Passkey')) entry.tags.push('Passkey');
+        entry.times.lastModTime = new Date();
+    }
+
     static async register(
         kdbxDb: kdbxweb.Kdbx,
         options: any,
@@ -528,8 +712,8 @@ export class PasskeyService {
             return error(PASSKEY_ERRORS.UNKNOWN_ERROR);
         }
 
-        const attestedAuthData = await buildAttestedAuthenticatorData(rpId, credentialId, generated.cosePublicKey);
-        const authenticatorData = await buildAuthenticatorData(rpId);
+        const attestedAuthData = await buildAttestedAuthenticatorData(rpId, credentialId, generated.cosePublicKey, true);
+        const authenticatorData = await buildAuthenticatorData(rpId, NEW_PASSKEY_BACKUP, true);
         const clientDataJson = buildClientDataJson(challenge, origin, false);
 
         const username = displayText(options.user?.name);
@@ -543,38 +727,10 @@ export class PasskeyService {
         const updatable = existing.find(e => e.userHandle === userHandle);
         const replaces = updatable ? { title: updatable.title, username: updatable.username } : undefined;
 
-        const store = () => {
-            let entry: kdbxweb.KdbxEntry;
-            if (updatable) {
-                entry = updatable.entry;
-                entry.pushHistory();
-                // Values rewritten outside any UI model: a save from a model
-                // built before this write must not push them back
-                KeepassDatabaseService.registerUnmodeledEdits([entry.uuid.toString()]);
-            } else {
-                const root = kdbxDb.getDefaultGroup();
-                const name = groupName || PASSKEYS_GROUP_NAME;
-                let group = root.groups.find(g => g.name === name);
-                if (!group) {
-                    group = kdbxDb.createGroup(root, name);
-                    KeepassDatabaseService.registerUnmodeledUuids([group.uuid.toString()]);
-                }
-                entry = kdbxDb.createEntry(group);
-                // Created outside any UI model: without this a save from a
-                // model built before this write would tombstone the passkey
-                KeepassDatabaseService.registerUnmodeledUuids([entry.uuid.toString()]);
-                entry.fields.set('Title', `${rpName} (Passkey)`);
-                entry.fields.set('UserName', username);
-                entry.fields.set('URL', origin);
-            }
-            entry.fields.set(PASSKEY_ATTRIBUTES.username, username);
-            entry.fields.set(PASSKEY_ATTRIBUTES.credentialId, kdbxweb.ProtectedValue.fromString(credentialIdB64));
-            entry.fields.set(PASSKEY_ATTRIBUTES.privateKeyPem, kdbxweb.ProtectedValue.fromString(generated.privateKeyPem));
-            entry.fields.set(PASSKEY_ATTRIBUTES.relyingParty, rpId);
-            entry.fields.set(PASSKEY_ATTRIBUTES.userHandle, kdbxweb.ProtectedValue.fromString(userHandle));
-            if (!entry.tags.includes('Passkey')) entry.tags.push('Passkey');
-            entry.times.lastModTime = new Date();
-        };
+        const store = () => this.writePasskey(kdbxDb, {
+            updatable: updatable?.entry, groupName, title: `${rpName} (Passkey)`, url: origin,
+            username, credentialIdB64, privateKeyPem: generated.privateKeyPem, rpId, userHandle,
+        });
 
         return {
             store,
@@ -625,6 +781,72 @@ export class PasskeyService {
         return { rpId, entries };
     }
 
+    static providerEntries(kdbxDb: kdbxweb.Kdbx, request: ProviderGetRequest): PasskeyEntryInfo[] {
+        return this.passkeyEntries(kdbxDb, request.rpId).filter(e =>
+            request.allowCredentials.length > 0 ? request.allowCredentials.includes(e.credentialId) : !!e.userHandle);
+    }
+
+    static async providerAssert(selected: PasskeyEntryInfo, request: ProviderGetRequest): Promise<{
+        credentialId: string; userHandle: string; authenticatorData: string; signature: string;
+    } | null> {
+        const privateKeyPem = attr(selected.entry, PASSKEY_ATTRIBUTES.privateKeyPem);
+        const credentialId = storedToBase64(selected.credentialId);
+        if (!privateKeyPem || !credentialId) return null;
+        const authenticatorData = await buildAuthenticatorData(request.rpId, backupFlags(selected.entry), request.userVerified);
+        let signature: Uint8Array;
+        try {
+            signature = await signWebAuthn(privateKeyPem, authenticatorData, request.clientDataHash);
+        } catch {
+            return null;
+        }
+        return {
+            credentialId,
+            userHandle: storedToBase64(selected.userHandle),
+            authenticatorData: base64(authenticatorData),
+            signature: base64(signature),
+        };
+    }
+
+    static async providerRegister(kdbxDb: kdbxweb.Kdbx, request: ProviderRegisterRequest, groupName?: string): Promise<
+        | { error: 'excluded' | 'unsupported' | 'failed' }
+        | {
+            store: () => void;
+            replaces?: { title: string; username: string };
+            reply: { credentialId: string; attestationObject: string };
+        }
+    > {
+        const alg = await this.pickAlgorithm(request.algorithms.map(alg => ({ type: 'public-key', alg })));
+        if (alg === null) return { error: 'unsupported' };
+
+        const existing = this.passkeyEntries(kdbxDb, request.rpId);
+        if (existing.some(e => request.excludeCredentials.includes(e.credentialId))) return { error: 'excluded' };
+
+        const credentialId = crypto.getRandomValues(new Uint8Array(32));
+        let generated: GeneratedKey;
+        try {
+            generated = await generateCredentialKey(alg);
+        } catch {
+            return { error: 'failed' };
+        }
+        const attestedAuthData = await buildAttestedAuthenticatorData(
+            request.rpId, credentialId, generated.cosePublicKey, request.userVerified);
+        const userHandle = b64urlEncode(request.userHandle);
+        const updatable = existing.find(e => e.userHandle === userHandle);
+
+        return {
+            store: () => this.writePasskey(kdbxDb, {
+                updatable: updatable?.entry, groupName, title: `${request.rpId} (Passkey)`, url: `https://${request.rpId}`,
+                username: request.userName, credentialIdB64: b64urlEncode(credentialId),
+                privateKeyPem: generated.privateKeyPem, rpId: request.rpId, userHandle,
+            }),
+            replaces: updatable ? { title: updatable.title, username: updatable.username } : undefined,
+            reply: {
+                credentialId: base64(credentialId),
+                attestationObject: base64(buildAttestationObject(attestedAuthData)),
+            },
+        };
+    }
+
     static async assert(selected: PasskeyEntryInfo, options: any, origin: string, rpId: string): Promise<any> {
         const privateKeyPem = attr(selected.entry, PASSKEY_ATTRIBUTES.privateKeyPem);
         if (!privateKeyPem) return { errorCode: PASSKEY_ERRORS.UNKNOWN_ERROR };
@@ -632,11 +854,11 @@ export class PasskeyService {
         const challenge = challengeText(options.challenge);
         if (challenge === null) return { errorCode: PASSKEY_ERRORS.INVALID_CHALLENGE };
 
-        const authenticatorData = await buildAuthenticatorData(rpId);
+        const authenticatorData = await buildAuthenticatorData(rpId, backupFlags(selected.entry), true);
         const clientDataJson = buildClientDataJson(challenge, origin, true);
         let signature: Uint8Array;
         try {
-            signature = await signWebAuthn(privateKeyPem, authenticatorData, clientDataJson);
+            signature = await signWebAuthn(privateKeyPem, authenticatorData, await sha256(clientDataJson));
         } catch {
             return { errorCode: PASSKEY_ERRORS.UNKNOWN_ERROR };
         }

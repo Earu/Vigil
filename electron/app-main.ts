@@ -9,6 +9,7 @@ import { refreshLoginItem } from './src/login-item';
 import { setupIpcHandlers } from './src/ipc';
 import { setupAutoUpdater } from './src/updater';
 import { setupBrowserIntegration } from './src/browser-integration';
+import { setupCredentialProvider } from './src/credential-provider';
 import { applyApplicationMenu } from './src/menu';
 import { handleFileOpen } from './src/file-operations';
 import { clearOnQuit, getPendingSecret } from './src/clipboard';
@@ -129,6 +130,7 @@ app.whenReady().then(() => {
     setupIpcHandlers();
     setupAutoUpdater();
     setupBrowserIntegration();
+    setupCredentialProvider();
     setupTray();
     void refreshLoginItem();
     spawnFirstWindow().then(win => {

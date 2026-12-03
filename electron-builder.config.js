@@ -14,6 +14,8 @@
 const path = require('path');
 const { pathToFileURL } = require('url');
 
+const credentialProviderBuild = pathToFileURL(path.join(__dirname, 'credential-provider', 'macos', 'build.mjs')).href;
+
 const WINDOWS_FLAG = /^--?(w|win|windows)(=.*)?$/;
 const PLATFORM_FLAG = /^--?(w|win|windows|m|mac|macos|l|linux)(=.*)?$/;
 
@@ -83,6 +85,11 @@ module.exports = {
     "afterPack": async (context) => {
         const { afterPack } = await import(pathToFileURL(path.join(__dirname, 'electron', 'verify-unpacked-natives.mjs')).href);
         await afterPack(context);
+        if (context.electronPlatformName === 'darwin') {
+            const { embedAppex } = await import(credentialProviderBuild);
+            const { productFilename, version } = context.packager.appInfo;
+            embedAppex(path.join(context.appOutDir, `${productFilename}.app`), version);
+        }
     },
     "extraMetadata": {
         "main": "dist-electron/main.js"
@@ -103,7 +110,16 @@ module.exports = {
         "entitlements": "build/entitlements.mac.plist",
         "entitlementsInherit": "build/entitlements.mac.inherit.plist",
         "provisioningProfile": "build/vigil.provisionprofile",
-        "notarize": true
+        "notarize": true,
+        // The credential provider extension is signed first, with its own
+        // profile and entitlements, then the default signer seals the app
+        // around it (credential-provider/macos/build.mjs)
+        "sign": async (opts) => {
+            const { signAppex } = await import(credentialProviderBuild);
+            signAppex(opts);
+            const { sign } = require('app-builder-lib/out/codeSign/macCodeSign');
+            return sign(opts);
+        }
     },
     "linux": {
         "target": "AppImage",

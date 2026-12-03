@@ -223,21 +223,32 @@ function persistEnabled(enabled: boolean): void {
 
 // ---- renderer bridge ----
 
-function askRenderer(win: BrowserWindow, action: string, payload: any, timeoutMs: number): Promise<any> {
+// An abort (the credential provider extension hung up) ends the request the
+// way the timeout does
+export function askRenderer(win: BrowserWindow, action: string, payload: any, timeoutMs: number, signal?: AbortSignal): Promise<any> {
     return new Promise((resolve) => {
         const id = ++requestCounter;
-        const timer = setTimeout(() => {
+        const giveUp = () => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', giveUp);
             pendingRendererRequests.delete(id);
             // The browser hears a denial now; the dialog must go with it, or
             // a later click saves a login or mints a passkey the browser was
             // told it did not get
             if (!win.isDestroyed()) win.webContents.send('browser-integration-cancel', { id });
             resolve({ errorCode: ERROR_DENIED });
-        }, timeoutMs);
+        };
+        if (signal?.aborted) {
+            resolve({ errorCode: ERROR_DENIED });
+            return;
+        }
+        const timer = setTimeout(giveUp, timeoutMs);
+        signal?.addEventListener('abort', giveUp);
         pendingRendererRequests.set(id, {
             senderId: win.webContents.id,
             resolve: (result) => {
                 clearTimeout(timer);
+                signal?.removeEventListener('abort', giveUp);
                 resolve(result);
             },
         });

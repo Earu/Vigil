@@ -161,6 +161,7 @@ fs.writeFileSync(path.join(destDir, MANIFEST_NAME), JSON.stringify(manifest, nul
 // building a stub that always reports "unimplemented" buys nothing
 if (process.platform === 'darwin') {
     buildAddon('touchid', { fallback: 'biometric unlock will fall back' });
+    buildAddon('provider', { fallback: 'the passkey provider extension will be unavailable' });
 }
 if (process.platform === 'win32' || process.platform === 'linux') {
     buildAddon('tpm', { fallback: 'PIN unlock will be unavailable' });

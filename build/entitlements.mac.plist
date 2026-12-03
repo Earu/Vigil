@@ -18,6 +18,16 @@
 	<array>
 		<string>HYFL5TVM3Y.earu.vigil.app</string>
 	</array>
+	<!-- The passkey provider extension (credential-provider/macos). The
+	     system sheet leaves the extension out of its list unless the app
+	     carries the AutoFill entitlement too. The group container holds the
+	     socket the extension reaches Vigil on -->
+	<key>com.apple.developer.authentication-services.autofill-credential-provider</key>
+	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.earu.vigil.app</string>
+	</array>
 	<!-- Electron under hardened runtime -->
 	<key>com.apple.security.cs.allow-jit</key>
 	<true/>

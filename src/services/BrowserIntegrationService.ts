@@ -5,7 +5,7 @@ import { PlaceholderService, uuidBase64ToHex } from './PlaceholderService';
 import { TotpService } from './TotpService';
 import { PasswordGeneratorService } from './PasswordGeneratorService';
 import { PassphraseService } from './PassphraseService';
-import { PasskeyService, PasskeyEntryInfo, PASSKEY_ERRORS } from './PasskeyService';
+import { PasskeyService, PasskeyEntryInfo, PASSKEY_ERRORS, parseProviderRequest } from './PasskeyService';
 import { isPublicSuffix } from './PublicSuffix';
 import { userSettingsService } from './UserSettingsService';
 
@@ -87,6 +87,11 @@ export interface BrowserRequestContext {
     // against a database the user just closed. When this says no after an
     // await, the request answers as a locked database does
     isCurrent?: () => boolean;
+    // Whether the main process has already answered this request with a
+    // denial (its timeout ran out, or the passkey provider extension hung
+    // up). Checked after a consent and before a write, so an approval that
+    // lands too late writes nothing the caller was told it did not get
+    isCancelled?: () => boolean;
     // Shows the pairing dialog; resolves with the connection name or null.
     // existingNames are the pairings the database already holds: a name that
     // repeats one of them replaces that pairing's key and silently
@@ -631,7 +636,7 @@ export class BrowserIntegrationService {
                     replaces: result.replaces,
                 });
                 if (this.lockedMeanwhile(ctx)) return { errorCode: ERROR_DATABASE_NOT_OPENED };
-                if (!consent) {
+                if (!consent || ctx.isCancelled?.()) {
                     return { response: { errorCode: PASSKEY_ERRORS.REQUEST_CANCELED } };
                 }
                 result.store();
@@ -674,6 +679,55 @@ export class BrowserIntegrationService {
                 }
                 const response = await PasskeyService.assert(selected, payload.publicKey, payload.origin, allowed.rpId);
                 return { response };
+            }
+
+            // From the macOS passkey provider extension (electron/src/
+            // credential-provider.ts), which only the main process can send:
+            // it checked the caller's code signature, so there is no
+            // association to test. Consent is asked every time. Replies are
+            // the extension's shape, { error } or the credential's fields
+            case 'provider-passkey-get':
+            case 'provider-passkey-register': {
+                const request = await parseProviderRequest(action, payload, {
+                    allowLocalhost: userSettingsService.getAllowPasskeysLocalhost(),
+                });
+                if (!request) return { error: 'malformed' };
+                const origin = `https://${request.rpId}`;
+
+                if (request.kind === 'get') {
+                    const entries = PasskeyService.providerEntries(kdbxDb, request);
+                    if (entries.length === 0) return { error: 'no-match' };
+                    const chosenId = await ctx.requestPasskeyConsent?.({
+                        kind: 'get',
+                        rpId: request.rpId,
+                        origin,
+                        entries: entries.map(e => ({ title: e.title, username: e.username, credentialId: e.credentialId })),
+                    });
+                    if (this.lockedMeanwhile(ctx)) return { error: 'cancelled' };
+                    const selected = entries.find(e => e.credentialId === chosenId);
+                    if (!selected) return { error: 'cancelled' };
+                    return await PasskeyService.providerAssert(selected, request) ?? { error: 'failed' };
+                }
+
+                const result = await PasskeyService.providerRegister(kdbxDb, request);
+                if ('error' in result) return result;
+                const consent = await ctx.requestPasskeyConsent?.({
+                    kind: 'register',
+                    rpId: request.rpId,
+                    origin,
+                    username: request.userName,
+                    replaces: result.replaces,
+                });
+                if (this.lockedMeanwhile(ctx) || !consent || ctx.isCancelled?.()) return { error: 'cancelled' };
+                result.store();
+                try {
+                    await ctx.saveDatabase();
+                } catch {
+                    // Same reasoning as passkeys-register: never report a key
+                    // the file does not hold
+                    return { error: 'failed' };
+                }
+                return result.reply;
             }
 
             case 'generate-password': {

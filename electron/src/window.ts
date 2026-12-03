@@ -32,10 +32,16 @@ export function findVaultWindow(filePath: string): BrowserWindow | undefined {
 
 // Notified with the open-vault count after every registry change; browser
 // integration uses the 0 <-> n transitions for lock/unlock signals
-let vaultWindowsListener: ((count: number) => void) | null = null;
+const vaultWindowsListeners = new Set<(count: number) => void>();
 
-export function onVaultWindowsChanged(listener: (count: number) => void): void {
-    vaultWindowsListener = listener;
+export function onVaultWindowsChanged(listener: (count: number) => void): () => void {
+    vaultWindowsListeners.add(listener);
+    return () => vaultWindowsListeners.delete(listener);
+}
+
+function notifyVaultWindows(): void {
+    const count = getVaultWindows().length;
+    for (const listener of [...vaultWindowsListeners]) listener(count);
 }
 
 function removeWindow(win: BrowserWindow): void {
@@ -71,7 +77,7 @@ export function registerVault(filePath: string, win: BrowserWindow): void {
     removeWindow(win);
     vaultWindows.set(normalizeVaultPath(filePath), win);
     watchVault(win, filePath, watchDeps(win, filePath));
-    vaultWindowsListener?.(getVaultWindows().length);
+    notifyVaultWindows();
 }
 
 export type FolderAccessRequest =
@@ -104,7 +110,7 @@ export async function requestVaultFolderAccess(win: BrowserWindow, filePath: str
 
 export function unregisterWindow(win: BrowserWindow): void {
     removeWindow(win);
-    vaultWindowsListener?.(getVaultWindows().length);
+    notifyVaultWindows();
 }
 
 export function getVaultWindows(): BrowserWindow[] {

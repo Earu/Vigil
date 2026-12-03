@@ -113,12 +113,19 @@ jobs:
       if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch'
       env:
         MAC_PROVISION_PROFILE: ${{ secrets.MAC_PROVISION_PROFILE }}
+        MAC_CREDENTIAL_PROVIDER_PROFILE: ${{ secrets.MAC_CREDENTIAL_PROVIDER_PROFILE }}
       run: |
         if [ -n "$MAC_PROVISION_PROFILE" ]; then
           printf '%s' "$MAC_PROVISION_PROFILE" | base64 --decode > build/vigil.provisionprofile
           echo "provisioning profile restored"
         else
           echo "no MAC_PROVISION_PROFILE secret, macOS build will be unsigned"
+        fi
+        # The passkey provider extension's own profile; a signed build without
+        # it fails (credential-provider/macos/build.mjs)
+        if [ -n "$MAC_CREDENTIAL_PROVIDER_PROFILE" ]; then
+          printf '%s' "$MAC_CREDENTIAL_PROVIDER_PROFILE" | base64 --decode > build/vigil-credential-provider.provisionprofile
+          echo "credential provider profile restored"
         fi
 
     # electron-builder builds its own keychain for the certificate and then

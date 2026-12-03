@@ -48,6 +48,7 @@ public
 
 # native addon build output (compiled per-platform, never committed)
 electron/native/*/build/
+credential-provider/*/build/
 
 # Signing material. The provisioning profile embeds the team name and the
 # certificate is private key material; neither belongs in a public repo.

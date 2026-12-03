@@ -240,7 +240,20 @@ function App() {
 	useEffect(() => {
 		if (!kdbxDb || !window.electron) return;
 
+		const inFlight = new Set<number>();
+		const cancelled = new Set<number>();
+
 		const handler = async ({ id, action, payload }: { id: number; action: string; payload: any }) => {
+			inFlight.add(id);
+			try {
+				await answer(id, action, payload);
+			} finally {
+				inFlight.delete(id);
+				cancelled.delete(id);
+			}
+		};
+
+		const answer = async (id: number, action: string, payload: any) => {
 			const database = databaseRef.current;
 			// No model to answer from. Returning without a word left the main
 			// process waiting out its whole timeout, which is two minutes for
@@ -254,6 +267,7 @@ function App() {
 					// A consent dialog can outlive the vault it was asked for: a lock
 					// while it is up must end the request, not answer it
 					isCurrent: () => kdbxDbRef.current === kdbxDb,
+					isCancelled: () => cancelled.has(id),
 					database,
 					kdbxDb,
 					saveDatabase: async () => {
@@ -288,10 +302,15 @@ function App() {
 		};
 
 		const unsubscribe = window.electron.on('browser-integration-request', handler);
-		// Main gave up waiting (its timeout passed and it already answered the
-		// browser with a denial): the dialog closes so a late click cannot save
-		// a login or mint a passkey the browser was told it did not get
-		const unsubscribeCancel = window.electron.on('browser-integration-cancel', ({ id }: { id: number }) => consentQueue.cancel(id));
+		// Main gave up waiting (its timeout passed, or the passkey provider
+		// extension hung up, and it already answered with a denial): the dialog
+		// closes so a late click cannot save a login or mint a passkey the
+		// caller was told it did not get, and a click that beat the message
+		// here is caught by isCancelled before the write
+		const unsubscribeCancel = window.electron.on('browser-integration-cancel', ({ id }: { id: number }) => {
+			if (inFlight.has(id)) cancelled.add(id);
+			consentQueue.cancel(id);
+		});
 		return () => {
 			unsubscribe();
 			unsubscribeCancel();

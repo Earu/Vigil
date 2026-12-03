@@ -122,7 +122,9 @@ bundle id nor any profile, so the kernel kills them and the app dies with
 so it reads as a windowing bug.
 
 `build/vigil.provisionprofile` is the Developer ID direct-distribution profile,
-valid to 2044. It is **not committed**, since it embeds the team name; keep a
+valid to 2044. Its App ID also carries AutoFill Credential Provider and the
+`group.earu.vigil.app` app group, for the passkey provider extension
+(`credential-provider/macos`), which has a profile of its own. It is **not committed**, since it embeds the team name; keep a
 local copy at that path, and CI restores it from `MAC_PROVISION_PROFILE`
 (base64). Regenerate by archiving in Xcode and exporting with
 `method: developer-id`; `xcodebuild build` only mints development profiles.
