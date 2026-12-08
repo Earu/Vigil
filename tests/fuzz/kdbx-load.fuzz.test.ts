@@ -4,6 +4,7 @@ import * as kdbxweb from 'kdbxweb';
 import { hashPassword } from '../../electron/src/crypto';
 import { installMockWindow } from '../helpers';
 import { settings, bytes, withinMs } from './fuzz';
+import type { KdfInfo } from '../../src/services/KeepassDatabaseService';
 
 installMockWindow();
 const { KeepassDatabaseService: Svc } = await import('../../src/services/KeepassDatabaseService');
@@ -97,6 +98,22 @@ const open = async (vault: Uint8Array, password: string): Promise<kdbxweb.Kdbx> 
 
 const isRefusal = (error: unknown): boolean => error instanceof Error;
 
+const MAX_TIMED_AES_ROUNDS = 1_000_000;
+const MAX_TIMED_ARGON2_MIB_PASSES = 64;
+
+const heavyKdf = (vault: Uint8Array): KdfInfo | null => {
+    let info: KdfInfo;
+    try {
+        info = Svc.peekKdfInfo(vault.slice().buffer);
+    } catch {
+        return null;
+    }
+    const heavy = info.type === 'aes' || info.type === 'aes-kdbx3'
+        ? !(info.iterations <= MAX_TIMED_AES_ROUNDS)
+        : !((info.memoryMiB ?? 0) * info.iterations <= MAX_TIMED_ARGON2_MIB_PASSES);
+    return heavy ? info : null;
+};
+
 const outcome = async (vault: Uint8Array, password: string): Promise<{ db?: kdbxweb.Kdbx; error?: unknown }> => {
     try {
         return { db: await open(vault, password) };
@@ -131,10 +148,17 @@ describe.each([3, 4] as const)('KDBX%i load under fuzz', (version) => {
         expect(db.header.versionMajor).toBe(version);
     });
 
-    it('a mutated file is refused with an Error in bounded time, or loads the original contents', async () => {
+    it('a mutated file is refused with an Error in bounded time, or loads the original contents; one asking for heavy key derivation gets the cap decision instead', async () => {
         const { vault, header } = fixtures[version];
         await fc.assert(fc.asyncProperty(mutation(vault.length, header), async (m) => {
             const mutated = apply(vault, m);
+            const heavy = heavyKdf(mutated);
+            if (heavy) {
+                const verdict = () => Svc.assertKdfOpenable(mutated.slice().buffer);
+                if (Svc.kdfWorkExceeded(heavy)) expect(verdict).toThrow('KDF_WORK_EXCEEDED');
+                else expect(verdict).not.toThrow();
+                return;
+            }
             let result: Awaited<ReturnType<typeof outcome>> = {};
             await withinMs(5_000, async () => { result = await outcome(mutated, PASSWORD); });
             if (result.db) expect(contents(result.db)).toBe(fixtures[version].contents);
