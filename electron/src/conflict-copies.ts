@@ -128,8 +128,9 @@ export class NotAFileError extends Error {
 // One handle for the size and the bytes, so what is measured is what is then
 // read rather than whatever the path names at each of two moments
 export async function readBoundedFile(filePath: string, maxBytes = MAX_VAULT_BYTES): Promise<Buffer> {
-    if (!(await fs.promises.stat(filePath)).isFile()) throw new NotAFileError();
-    const handle = await fs.promises.open(filePath, 'r');
+    const handle = await fs.promises.open(filePath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0)).catch((error: NodeJS.ErrnoException) => {
+        throw error.code === 'EISDIR' ? new NotAFileError() : error;
+    });
     try {
         const stats = await handle.stat();
         if (!stats.isFile()) throw new NotAFileError();
