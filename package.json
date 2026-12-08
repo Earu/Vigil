@@ -70,5 +70,11 @@
 		"tar-fs": "^2.1.5",
 		"minimatch@>=7.0.0 <11.0.8": "^11.0.8"
 	},
+	"allowScripts": {
+		"keytar@7.9.0": true,
+		"electron-winstaller": false,
+		"esbuild": false,
+		"node-hid": false
+	},
 	"main": "dist-electron/main.js"
 }

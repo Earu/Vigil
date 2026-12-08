@@ -28,9 +28,6 @@ interface UserSettings {
     // Vaults whose weak key derivation the user chose to live with, so the
     // warning at unlock stops asking. Keyed by database path
     weakKdfAccepted?: Record<string, boolean>;
-    // Fetching entry icons from Google's favicon service sends each entry's
-    // domain to Google, so it is opt-in
-    fetchFavicons?: boolean;
     // WebAuthn treats localhost as a secure context, but serving passkeys to
     // arbitrary local processes is opt-in (matches KeePassXC's setting)
     allowPasskeysLocalhost?: boolean;
@@ -121,15 +118,6 @@ class UserSettingsService {
         } catch { /* storage unavailable */ }
         this.version++;
         this.listeners.forEach(listener => listener());
-    }
-
-    getFetchFavicons(): boolean {
-        return this.current.fetchFavicons ?? false;
-    }
-
-    setFetchFavicons(enabled: boolean): void {
-        this.current.fetchFavicons = enabled;
-        this.saveSettings();
     }
 
     getSshAgentEnabled(): boolean {

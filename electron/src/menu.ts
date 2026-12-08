@@ -1,4 +1,5 @@
 import { Menu, MenuItemConstructorOptions, BrowserWindow, app } from 'electron';
+import { recordGesture } from './gesture';
 
 // Electron installs a default menu whenever the app sets none, and that menu
 // carries View -> Toggle Developer Tools. In a packaged build that is a way
@@ -21,7 +22,10 @@ import { Menu, MenuItemConstructorOptions, BrowserWindow, app } from 'electron';
 export const MENU_ACTION_CHANNEL = 'menu-action';
 
 const send = (action: string) => () => {
-    BrowserWindow.getFocusedWindow()?.webContents.send(MENU_ACTION_CHANNEL, action);
+    const win = BrowserWindow.getFocusedWindow();
+    if (!win) return;
+    recordGesture(win);
+    win.webContents.send(MENU_ACTION_CHANNEL, action);
 };
 
 export function buildMacTemplate(): MenuItemConstructorOptions[] {

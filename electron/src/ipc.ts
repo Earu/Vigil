@@ -38,7 +38,7 @@ import {
     applyTpmLockout
 } from './biometrics';
 import { checkEmailBreaches, setHibpApiKey, hasHibpApiKey } from './hibp';
-import { fetchFavicon } from './favicon';
+import { fetchFavicon, isFaviconFetchingEnabled, setFaviconFetchingEnabled } from './favicon';
 import { isSupported as isContentProtectionSupported, isContentProtectionEnabled, setContentProtectionEnabled } from './content-protection';
 import { isTrayEnabled, setTrayEnabled } from './tray';
 import { getOpenAtLogin, isLoginItemSupported, setOpenAtLogin } from './login-item';
@@ -667,6 +667,19 @@ export function setupIpcHandlers(): void {
         return await fetchFavicon(host);
     });
 
+    handle('get-favicon-fetching', () => isFaviconFetchingEnabled());
+
+    handle('set-favicon-fetching', (event, enabled: unknown) => {
+        if (typeof enabled !== 'boolean') return { success: false, enabled: isFaviconFetchingEnabled(), error: 'Invalid setting' };
+        if (enabled) {
+            const senderWindow = BrowserWindow.fromWebContents(event.sender);
+            if (!senderWindow || !consumeRecentGesture(senderWindow)) {
+                return { success: false, enabled: isFaviconFetchingEnabled(), error: 'This setting must follow a click in the window' };
+            }
+        }
+        return setFaviconFetchingEnabled(enabled);
+    });
+
     // Screen capture protection
     handle('get-content-protection', () => ({
         supported: isContentProtectionSupported(),
@@ -705,7 +718,12 @@ export function setupIpcHandlers(): void {
         return await clearClipboard();
     });
 
-    handle('open-external', async (_, url: string) => {
+    handle('open-external', async (event, url: unknown) => {
+        if (typeof url !== 'string') return { success: false, error: 'That does not look like a link' };
+        const senderWindow = BrowserWindow.fromWebContents(event.sender);
+        if (!senderWindow || !consumeRecentGesture(senderWindow)) {
+            return { success: false, error: 'Links open only after a click or key press in the window' };
+        }
         return await openExternal(url);
     });
 

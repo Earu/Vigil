@@ -83,8 +83,9 @@ function serve(socket: net.Socket, handle: ProviderHandler): void {
         aborter.abort();
     });
     socket.on('error', () => { /* the extension went away */ });
-    socket.on('data', (chunk) => {
-        buffer += chunk.toString('utf8');
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk: string) => {
+        buffer += chunk;
         if (buffer.length > MAX_LINE_BYTES) {
             socket.destroy();
             return;

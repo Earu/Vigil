@@ -1,5 +1,6 @@
 import { app, BrowserWindow } from 'electron';
 import * as pcsc from '../native/pcsc';
+import * as pipe from '../native/pipe';
 import * as tpm from '../native/tpm';
 import * as touchid from '../native/touchid';
 
@@ -34,7 +35,7 @@ export function runSmokeBoot(win: BrowserWindow): void {
             finish({
                 url: win.webContents.getURL(),
                 rendered,
-                natives: { pcsc: pcsc.isLoaded(), tpm: tpm.isLoaded(), touchid: touchid.isLoaded() },
+                natives: { pcsc: pcsc.isLoaded(), tpm: tpm.isLoaded(), touchid: touchid.isLoaded(), pipe: pipe.isLoaded() },
                 bridge: await evaluate('typeof window.electron'),
                 platform: await evaluate('window.electron.getPlatform()'),
                 // Settings live in localStorage, which the origin only has

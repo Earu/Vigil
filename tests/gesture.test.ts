@@ -4,7 +4,7 @@ import { describe, it, expect } from 'vitest';
 // Chromium reports that input to the main process; page script cannot fake
 // it, and a gesture is spent by the first action that uses it
 
-const { trackGestures, consumeRecentGesture } = await import('../electron/src/gesture');
+const { trackGestures, consumeRecentGesture, recordGesture } = await import('../electron/src/gesture');
 
 type Listener = (event: unknown, input: { type: string }) => void;
 
@@ -70,5 +70,14 @@ describe('consumeRecentGesture', () => {
         a.input('mouseDown');
         expect(consumeRecentGesture(b.win, 1001)).toBe(false);
         expect(consumeRecentGesture(a.win, 1001)).toBe(true);
+    });
+
+    it('takes a gesture the main process saw directly, such as a menu click, under the same window and spending rules', () => {
+        const { win } = fakeWindow();
+        recordGesture(win, 1000);
+        expect(consumeRecentGesture(win, 3001)).toBe(false);
+        recordGesture(win, 4000);
+        expect(consumeRecentGesture(win, 4500)).toBe(true);
+        expect(consumeRecentGesture(win, 4600)).toBe(false);
     });
 });

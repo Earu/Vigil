@@ -5,7 +5,7 @@ import path from 'path';
 import { backupBeforeWrite, BackupRequest, DEFAULT_BACKUP_OPTIONS } from './backups';
 import { grantPath, grantPathPersistent } from './path-authority';
 import { materialize, isEvicted, describeReadFailure } from './cloud-files';
-import { readBoundedFile, VaultTooLargeError } from './conflict-copies';
+import { readBoundedFile, NotAFileError, VaultTooLargeError } from './conflict-copies';
 
 const LAST_DB_PATH = path.join(app.getPath('userData'), 'last_database.json');
 
@@ -349,7 +349,7 @@ export async function readFile(filePath: string): Promise<{ success: boolean, er
         console.error('Failed to read file:', error);
         // Worth saying out loud rather than reading as a generic failure:
         // nothing the user can do to the file will make a retry work
-        if (error instanceof VaultTooLargeError) return { success: false, error: error.message };
+        if (error instanceof VaultTooLargeError || error instanceof NotAFileError) return { success: false, error: error.message };
         return { success: false, error: describeReadFailure(filePath, error) };
     }
 }
@@ -361,7 +361,7 @@ export async function handleFileOpen(filePath: string, targetWindow?: BrowserWin
         // All of them open a vault, which save-to-file later overwrites
         grantPath(filePath, { write: true });
         await materialize(filePath);
-        const result = await fs.promises.readFile(filePath);
+        const result = await readBoundedFile(filePath);
         const window = targetWindow ?? BrowserWindow.getAllWindows()[0];
         if (!window || window.isDestroyed()) return;
 

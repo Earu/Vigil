@@ -139,6 +139,12 @@ vi.mock('../electron/src/gesture', () => ({
     consumeRecentGesture: vi.fn(() => true),
 }));
 
+vi.mock('../electron/src/favicon', () => ({
+    fetchFavicon: vi.fn(),
+    isFaviconFetchingEnabled: vi.fn(() => false),
+    setFaviconFetchingEnabled: vi.fn((enabled: boolean) => ({ success: true, enabled })),
+}));
+
 vi.mock('../electron/src/qr-decode', () => ({
     decodeQrFromImage: vi.fn(() => null),
 }));
@@ -160,6 +166,8 @@ const authority = await import('../electron/src/path-authority');
 const gesture = await import('../electron/src/gesture');
 const qrDecode = await import('../electron/src/qr-decode');
 const conflictCopies = await import('../electron/src/conflict-copies');
+const utils = await import('../electron/src/utils');
+const favicon = await import('../electron/src/favicon');
 
 const { setupIpcHandlers } = await import('../electron/src/ipc');
 setupIpcHandlers();
@@ -611,6 +619,74 @@ describe('set-pin-allow-unprotected gating', () => {
         consume.mockReturnValue(false);
         expect(await invoke('set-pin-allow-unprotected', false)).toEqual({ success: true });
         expect(setAllow).toHaveBeenCalledWith(false);
+    });
+});
+
+describe('open-external gating', () => {
+    const consume = vi.mocked(gesture.consumeRecentGesture);
+    const open = vi.mocked(utils.openExternal);
+
+    beforeEach(() => {
+        open.mockClear().mockResolvedValue({ success: true });
+        fromWebContents.mockReturnValue({});
+    });
+
+    it('refuses a link without a recent click or key press', async () => {
+        consume.mockReturnValue(false);
+        expect(await invoke('open-external', 'https://example.com')).toMatchObject({ success: false });
+        expect(open).not.toHaveBeenCalled();
+    });
+
+    it('refuses a sender that is not a window', async () => {
+        consume.mockReturnValue(true);
+        fromWebContents.mockReturnValue(null);
+        expect(await invoke('open-external', 'https://example.com')).toMatchObject({ success: false });
+        expect(open).not.toHaveBeenCalled();
+    });
+
+    it('refuses something that is not a string', async () => {
+        consume.mockReturnValue(true);
+        expect(await invoke('open-external', { href: 'https://example.com' })).toMatchObject({ success: false });
+        expect(open).not.toHaveBeenCalled();
+    });
+
+    it('opens the link after a gesture', async () => {
+        consume.mockReturnValue(true);
+        expect(await invoke('open-external', 'https://example.com')).toEqual({ success: true });
+        expect(open).toHaveBeenCalledWith('https://example.com');
+    });
+});
+
+describe('set-favicon-fetching gating', () => {
+    const consume = vi.mocked(gesture.consumeRecentGesture);
+    const setEnabled = vi.mocked(favicon.setFaviconFetchingEnabled);
+
+    beforeEach(() => {
+        fromWebContents.mockReturnValue({});
+    });
+
+    it('refuses to turn fetching on without a recent gesture', async () => {
+        consume.mockReturnValue(false);
+        expect(await invoke('set-favicon-fetching', true)).toMatchObject({ success: false, enabled: false });
+        expect(setEnabled).not.toHaveBeenCalled();
+    });
+
+    it('turns it on after a gesture', async () => {
+        consume.mockReturnValue(true);
+        expect(await invoke('set-favicon-fetching', true)).toEqual({ success: true, enabled: true });
+        expect(setEnabled).toHaveBeenCalledWith(true);
+    });
+
+    it('turns it off without a gesture', async () => {
+        consume.mockReturnValue(false);
+        expect(await invoke('set-favicon-fetching', false)).toEqual({ success: true, enabled: false });
+        expect(setEnabled).toHaveBeenCalledWith(false);
+    });
+
+    it('refuses a value that is not a boolean', async () => {
+        consume.mockReturnValue(true);
+        expect(await invoke('set-favicon-fetching', 'yes')).toMatchObject({ success: false });
+        expect(setEnabled).not.toHaveBeenCalled();
     });
 });
 

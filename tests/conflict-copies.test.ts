@@ -3,6 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import { execFileSync } from 'child_process';
 import {
     isConflictCopyName,
     scanConflictCopies,
@@ -15,6 +16,7 @@ import {
     hashFile,
     MAX_VAULT_BYTES,
     VaultTooLargeError,
+    NotAFileError,
 } from '../electron/src/conflict-copies';
 
 // A sync client that cannot merge keeps both versions under a name of its
@@ -238,6 +240,24 @@ describe('the bound on what counts as a vault-sized file', () => {
         const file = path.join(dir, 'big.kdbx');
         fs.writeFileSync(file, Buffer.alloc(2048));
         await expect(readBoundedFile(file, 1024)).rejects.toBeInstanceOf(VaultTooLargeError);
+    });
+
+    it.skipIf(process.platform === 'win32')('refuses a named pipe without waiting for a writer', async () => {
+        const fifo = path.join(dir, 'pipe.kdbx');
+        execFileSync('mkfifo', [fifo]);
+        await expect(readBoundedFile(fifo)).rejects.toBeInstanceOf(NotAFileError);
+    }, 2000);
+
+    it.skipIf(process.platform === 'win32')('refuses a device behind a link, which reports no size', async () => {
+        const link = path.join(dir, 'zero.kdbx');
+        fs.symlinkSync('/dev/zero', link);
+        await expect(readBoundedFile(link)).rejects.toBeInstanceOf(NotAFileError);
+    }, 2000);
+
+    it('refuses a directory', async () => {
+        const folder = path.join(dir, 'folder.kdbx');
+        fs.mkdirSync(folder);
+        await expect(readBoundedFile(folder)).rejects.toBeInstanceOf(NotAFileError);
     });
 
     it('hashes through the same bound', async () => {

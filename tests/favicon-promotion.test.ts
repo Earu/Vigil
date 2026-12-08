@@ -10,7 +10,7 @@ import { installMockWindow, cred, loadSaved, MockEnv } from './helpers';
 const env: MockEnv = installMockWindow();
 const { KeepassDatabaseService: Svc } = await import('../src/services/KeepassDatabaseService');
 const { FaviconService } = await import('../src/services/FaviconService');
-const { userSettingsService } = await import('../src/services/UserSettingsService');
+let faviconFetching = true;
 
 const PNG_BYTES = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 9]);
 
@@ -45,8 +45,9 @@ beforeEach(() => {
     env.disk.mtime = 100;
     fetchFavicon.mockClear();
     FaviconService.reset();
-    userSettingsService.setFetchFavicons(true);
+    faviconFetching = true;
     (globalThis as any).window.electron.fetchFavicon = fetchFavicon;
+    (globalThis as any).window.electron.getFaviconFetching = async () => faviconFetching;
 });
 
 describe('favicon promotion', () => {
@@ -89,7 +90,7 @@ describe('favicon promotion', () => {
     });
 
     it('does nothing with the favicon setting off', async () => {
-        userSettingsService.setFetchFavicons(false);
+        faviconFetching = false;
         const db = await vaultWithUrls();
         const save = vi.fn(async () => {});
         await FaviconService.sweep(db, Svc.convertKdbxToDatabase(db), save);

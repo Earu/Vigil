@@ -3,6 +3,7 @@ import fs from 'fs';
 import { execFile } from 'child_process';
 import { BrowserWindow } from 'electron';
 import { ParsedSshKey, WireReader, fingerprintOf, wireString, wireU32 } from './ssh-key';
+import * as pipe from '../native/pipe';
 
 // A client of the running ssh-agent, the way KeePassXC's SSH agent
 // integration is one: keys stored in the vault are pushed into the agent the
@@ -153,7 +154,19 @@ export async function listIdentities(): Promise<AgentIdentity[]> {
     return identities;
 }
 
+const TRUSTED_PIPE_OWNERS = new Set(['system', 'administrators', 'user']);
+
+async function ensureTrustedAgent(): Promise<void> {
+    if (await agentSocketPath() !== WINDOWS_PIPE) return;
+    const owner = pipe.pipeOwner(WINDOWS_PIPE);
+    if (TRUSTED_PIPE_OWNERS.has(owner)) return;
+    if (owner === 'absent') throw new Error('No SSH agent is running');
+    if (owner === 'other') throw new Error('The SSH agent belongs to another account on this computer');
+    throw new Error('Could not check who runs the SSH agent');
+}
+
 export async function addIdentity(key: ParsedSshKey, options: AddOptions): Promise<void> {
+    await ensureTrustedAgent();
     const constrained = !!options.confirm || (options.lifetimeSeconds ?? 0) > 0;
     const parts: Buffer[] = [
         Buffer.from([constrained ? SSH_AGENTC_ADD_ID_CONSTRAINED : SSH_AGENTC_ADD_IDENTITY]),

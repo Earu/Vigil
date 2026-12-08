@@ -166,6 +166,9 @@ if (process.platform === 'darwin') {
 if (process.platform === 'win32' || process.platform === 'linux') {
     buildAddon('tpm', { fallback: 'PIN unlock will be unavailable' });
 }
+if (process.platform === 'win32') {
+    buildAddon('pipe', { fallback: 'SSH keys will not be sent to the agent' });
+}
 // PC/SC is the YubiKey OATH transport on every platform. Linux needs the
 // pcsclite headers (see electron/native/pcsc/README.md)
 buildAddon('pcsc', { fallback: 'YubiKey OATH codes will be unavailable' });

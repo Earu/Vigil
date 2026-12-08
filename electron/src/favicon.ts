@@ -1,4 +1,6 @@
-import { net } from 'electron';
+import { app, net } from 'electron';
+import fs from 'fs';
+import path from 'path';
 
 // Favicon download for the renderer's icon promotion. Runs here so the
 // renderer needs no network access of its own; the URL is built from a
@@ -16,7 +18,30 @@ export interface FaviconResult {
     error?: string;
 }
 
+const configFile = () => path.join(app.getPath('userData'), 'favicon-config.json');
+
+export function isFaviconFetchingEnabled(): boolean {
+    try {
+        return JSON.parse(fs.readFileSync(configFile(), 'utf8')).enabled === true;
+    } catch {
+        return false;
+    }
+}
+
+export function setFaviconFetchingEnabled(enabled: boolean): { success: boolean; enabled: boolean; error?: string } {
+    try {
+        fs.writeFileSync(configFile(), JSON.stringify({ enabled }), { mode: 0o600 });
+        return { success: true, enabled };
+    } catch (error) {
+        console.error('Failed to store the favicon setting:', error);
+        return { success: false, enabled: isFaviconFetchingEnabled(), error: 'Failed to store the setting' };
+    }
+}
+
 export async function fetchFavicon(host: unknown): Promise<FaviconResult> {
+    if (!isFaviconFetchingEnabled()) {
+        return { success: false, error: 'Fetching website icons is turned off' };
+    }
     if (typeof host !== 'string' || host.length > 253 || !HOST_PATTERN.test(host)) {
         return { success: false, error: 'Invalid host' };
     }

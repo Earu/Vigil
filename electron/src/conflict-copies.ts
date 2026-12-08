@@ -118,13 +118,22 @@ export class VaultTooLargeError extends Error {
     }
 }
 
+export class NotAFileError extends Error {
+    constructor() {
+        super('This is not a file');
+        this.name = 'NotAFileError';
+    }
+}
+
 // One handle for the size and the bytes, so what is measured is what is then
 // read rather than whatever the path names at each of two moments
 export async function readBoundedFile(filePath: string, maxBytes = MAX_VAULT_BYTES): Promise<Buffer> {
+    if (!(await fs.promises.stat(filePath)).isFile()) throw new NotAFileError();
     const handle = await fs.promises.open(filePath, 'r');
     try {
-        const { size } = await handle.stat();
-        if (size > maxBytes) throw new VaultTooLargeError(size);
+        const stats = await handle.stat();
+        if (!stats.isFile()) throw new NotAFileError();
+        if (stats.size > maxBytes) throw new VaultTooLargeError(stats.size);
         return await handle.readFile();
     } finally {
         await handle.close();

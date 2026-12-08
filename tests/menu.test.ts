@@ -8,9 +8,10 @@ let template: any[] | null = null;
 let setMenuCalls: unknown[] = [];
 
 let sent: unknown[][] = [];
+const focused = { webContents: { send: (...args: unknown[]) => { sent.push(args); } } };
 vi.mock('electron', () => ({
     app: { get isPackaged() { return isPackaged; }, name: 'Vigil' },
-    BrowserWindow: { getFocusedWindow: () => ({ webContents: { send: (...args: unknown[]) => { sent.push(args); } } }) },
+    BrowserWindow: { getFocusedWindow: () => focused },
     Menu: {
         buildFromTemplate: (t: any[]) => { template = t; built = { menu: true }; return built; },
         setApplicationMenu: (menu: unknown) => { setMenuCalls.push(menu); },
@@ -108,5 +109,16 @@ describe('packaged builds', () => {
         });
         items.find((item: any) => item.label === 'Lock').click();
         expect(sent).toEqual([['menu-action', 'lock']]);
+    });
+
+    it('counts a menu click as a gesture in the focused window, so Open URL can follow it', async () => {
+        const menu = await load();
+        const { consumeRecentGesture } = await import('../electron/src/gesture');
+        menu.applyApplicationMenu();
+        expect(consumeRecentGesture(focused as any)).toBe(false);
+        const openUrl = template!.flatMap(item => item.submenu ?? []).find((item: any) => item.label === 'Open URL');
+        openUrl.click();
+        expect(sent).toEqual([['menu-action', 'openUrl']]);
+        expect(consumeRecentGesture(focused as any)).toBe(true);
     });
 });

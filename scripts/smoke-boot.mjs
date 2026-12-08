@@ -145,7 +145,10 @@ try {
     check('preload bridge present', report.bridge === 'object', String(report.bridge));
     check('IPC round trip', report.platform === process.platform, String(report.platform));
     check('localStorage works on the app origin', report.storage === true, String(report.storage));
-    const expectedNatives = process.platform === 'darwin' ? ['pcsc', 'touchid'] : ['pcsc', 'tpm'];
+    const expectedNatives = {
+        darwin: ['pcsc', 'touchid'],
+        win32: ['pcsc', 'tpm', 'pipe'],
+    }[process.platform] ?? ['pcsc', 'tpm'];
     for (const name of expectedNatives) {
         check(`the ${name} addon loaded`, report.natives?.[name] === true, JSON.stringify(report.natives));
     }

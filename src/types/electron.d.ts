@@ -229,6 +229,8 @@ export interface IElectronAPI {
 	hasHibpApiKey: () => Promise<boolean>;
 	// Favicon bytes for icon promotion; fails rather than returning placeholders
 	fetchFavicon: (host: string) => Promise<{ success: boolean; data?: Uint8Array; error?: string }>;
+	getFaviconFetching: () => Promise<boolean>;
+	setFaviconFetching: (enabled: boolean) => Promise<{ success: boolean; enabled: boolean; error?: string }>;
 	isHardwareKeyPresent: () => Promise<boolean>;
 	listHardwareKeys: () => Promise<{ keys: HardwareKeyInfo[]; blocked: boolean }>;
 	hardwareKeyChallenge: (serial: number | null, slot: 1 | 2, challenge: ArrayBuffer) => Promise<{ success: boolean; response?: Uint8Array; error?: string }>;

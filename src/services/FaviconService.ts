@@ -2,7 +2,6 @@ import * as kdbxweb from 'kdbxweb';
 import { Database } from '../types/database';
 import { BrowserIntegrationService } from './BrowserIntegrationService';
 import { KeepassDatabaseService } from './KeepassDatabaseService';
-import { userSettingsService } from './UserSettingsService';
 
 // Favicon promotion: an entry showing a fetched favicon gets that image
 // written into the database as a KeePass custom icon, after which every
@@ -57,9 +56,10 @@ export class FaviconService {
         saveDatabase: () => Promise<void>,
         blocked?: () => boolean
     ): Promise<void> {
-        if (this.sweepInFlight) return;
-        if (!userSettingsService.getFetchFavicons()) return;
-        if (!window.electron?.fetchFavicon) return;
+        if (this.sweepInFlight || !window.electron?.fetchFavicon) return;
+        const generation = this.generation;
+        if (!await window.electron.getFaviconFetching().catch(() => false)) return;
+        if (this.sweepInFlight || generation !== this.generation) return;
 
         // Entries still rendering off the network, grouped by host
         const byHost = new Map<string, string[]>();
@@ -78,7 +78,6 @@ export class FaviconService {
         if (byHost.size === 0) return;
 
         this.sweepInFlight = true;
-        const generation = this.generation;
         try {
             const kdbxEntries = new Map<string, kdbxweb.KdbxEntry>();
             for (const entry of kdbxDb.getDefaultGroup().allEntries()) {

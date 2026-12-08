@@ -86,7 +86,7 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
     const [showApiKey, setShowApiKey] = useState(false);
     const [checkPasswordBreaches, setCheckPasswordBreaches] = useState<boolean>(userSettingsService.getCheckPasswordBreaches());
     const [showImportModal, setShowImportModal] = useState(false);
-    const [fetchFavicons, setFetchFavicons] = useState<boolean>(userSettingsService.getFetchFavicons());
+    const [fetchFavicons, setFetchFavicons] = useState<boolean>(false);
     const [lockOnMinimize, setLockOnMinimize] = useState<boolean>(userSettingsService.getLockOnMinimize());
     const [clipboardClearSeconds, setClipboardClearSeconds] = useState<number>(userSettingsService.getClipboardClearSeconds());
     const [allowPasskeysLocalhost, setAllowPasskeysLocalhost] = useState<boolean>(userSettingsService.getAllowPasskeysLocalhost());
@@ -169,6 +169,7 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
             .catch(() => {});
         window.electron.getContentProtection().then(setContentProtection).catch(() => {});
         window.electron.getDesktopIntegration?.().then(setDesktop).catch(() => {});
+        window.electron.getFaviconFetching?.().then(setFetchFavicons).catch(() => {});
         window.electron.getPlatform().then(platform => setIsMac(platform === 'darwin')).catch(() => {});
         window.electron.sshAgentStatus?.().then(setSshAgent).catch(() => {});
         window.electron.getBiometricsConfig?.()
@@ -274,6 +275,16 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
             ? await window.electron.setTrayEnabled(enabled)
             : await window.electron.setOpenAtLogin(enabled);
         setDesktop(current => current && { ...current, [key]: result.enabled });
+        if (!result.success) {
+            (window as any).showToast?.({ message: result.error || 'Failed to change the setting', type: 'error', duration: 5000 });
+        }
+    };
+
+    const handleFaviconToggle = async (enabled: boolean) => {
+        if (!window.electron) return;
+        setFetchFavicons(enabled);
+        const result = await window.electron.setFaviconFetching(enabled);
+        setFetchFavicons(result.enabled);
         if (!result.success) {
             (window as any).showToast?.({ message: result.error || 'Failed to change the setting', type: 'error', duration: 5000 });
         }
@@ -971,10 +982,7 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
                                         <Toggle
                                             id="fetch-favicons"
                                             checked={fetchFavicons}
-                                            onChange={(checked) => {
-                                                setFetchFavicons(checked);
-                                                userSettingsService.setFetchFavicons(checked);
-                                            }}
+                                            onChange={handleFaviconToggle}
                                         />
                                     </SettingRow>
                                 </div>

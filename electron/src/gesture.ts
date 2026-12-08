@@ -16,8 +16,12 @@ const lastGesture = new WeakMap<object, number>();
 
 export function trackGestures(win: BrowserWindow, now: () => number = Date.now): void {
     win.webContents.on('input-event', (_event, input) => {
-        if (GESTURE_TYPES.has(input.type)) lastGesture.set(win, now());
+        if (GESTURE_TYPES.has(input.type)) recordGesture(win, now());
     });
+}
+
+export function recordGesture(win: BrowserWindow, now: number = Date.now()): void {
+    lastGesture.set(win, now);
 }
 
 export function consumeRecentGesture(win: BrowserWindow, now: number = Date.now()): boolean {
