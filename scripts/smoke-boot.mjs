@@ -18,7 +18,7 @@
 //     node scripts/smoke-boot.mjs [binary] [-- extra electron args]
 //
 // On a headless runner wrap it in xvfb-run and pass --ozone-platform=x11.
-// The binary defaults to the Linux unpacked output of electron-builder.
+// The binary defaults to electron-builder's unpacked output for this platform.
 
 import { spawn } from 'child_process';
 import fs from 'fs';
@@ -32,10 +32,13 @@ const REFUSAL_TIMEOUT_MS = 15_000;
 function findBinary(explicit) {
     if (explicit) return explicit;
     const dist = path.resolve('dist');
+    const [folder, executable] = process.platform === 'darwin'
+        ? [/^mac(-\w+)?$/, path.join('Vigil.app', 'Contents', 'MacOS', 'Vigil')]
+        : [/^linux(-\w+)?-unpacked$/, 'vigil'];
     const candidates = fs.existsSync(dist)
         ? fs.readdirSync(dist)
-            .filter(name => /^linux(-\w+)?-unpacked$/.test(name))
-            .map(name => path.join(dist, name, 'vigil'))
+            .filter(name => folder.test(name))
+            .map(name => path.join(dist, name, executable))
             .filter(file => fs.existsSync(file))
         : [];
     if (candidates.length === 0) {
@@ -78,6 +81,9 @@ const configHome = fs.mkdtempSync(path.join(os.tmpdir(), 'vigil-smoke-'));
 // NODE_ENV=development would point a dev build at a Vite server; neither
 // belongs in a test of the packaged app
 const env = { ...process.env, XDG_CONFIG_HOME: configHome };
+// macOS ignores XDG_CONFIG_HOME: CFFIXED_USER_HOME moves ~/Library, where
+// userData and the logs live, so the run stays off the real profile
+if (process.platform === 'darwin') Object.assign(env, { HOME: configHome, CFFIXED_USER_HOME: configHome });
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.ELECTRON_NO_ATTACH_CONSOLE;
 delete env.NODE_ENV;
@@ -157,7 +163,9 @@ try {
     }
     check('exited cleanly', boot.exit?.code === 0, JSON.stringify(boot.exit));
 
-    const logFile = path.join(configHome, 'Vigil', 'logs', 'main.log');
+    const logFile = process.platform === 'darwin'
+        ? path.join(configHome, 'Library', 'Logs', 'Vigil', 'main.log')
+        : path.join(configHome, 'Vigil', 'logs', 'main.log');
     const log = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8') : '';
     const errors = log.split('\n').filter(l => /\[error\]/.test(l));
     check('no errors logged', errors.length === 0, errors.join(' | '));

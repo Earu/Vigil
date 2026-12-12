@@ -18,7 +18,10 @@ const TOKEN = 'f'.repeat(64);
 const state = vi.hoisted(() => ({
     client: undefined as unknown as { writes: string[]; emit(event: string, ...args: unknown[]): boolean },
     tokenFile: `${process.env.TMPDIR || '/tmp'}/vigil-proxy-framing-token-${process.pid}`,
+    disableSelf: vi.fn(() => true),
 }));
+
+vi.mock('../electron/native/nodump', () => ({ disableSelf: state.disableSelf }));
 
 vi.mock('net', async () => {
     const { EventEmitter } = await import('events');
@@ -244,6 +247,15 @@ describe('socket to browser', () => {
 });
 
 describe('lifecycle', () => {
+    it('limits core dumps before it reads the token', () => {
+        state.disableSelf.mockClear();
+        const open = vi.spyOn(fs, 'openSync');
+        run();
+        expect(state.disableSelf).toHaveBeenCalledOnce();
+        expect(state.disableSelf.mock.invocationCallOrder[0]).toBeLessThan(open.mock.invocationCallOrder[0]);
+        open.mockRestore();
+    });
+
     it('exits with 1 when the socket errors', () => {
         expectExit(() => client.emit('error', new Error('refused')), 1);
     });

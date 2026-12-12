@@ -34,7 +34,7 @@ describe('descendantsOf', () => {
     });
 });
 
-describe.runIf(process.platform === 'linux')('disableCoreDumps', () => {
+describe.runIf(process.platform === 'linux' || process.platform === 'darwin')('disableCoreDumps', () => {
     it('leaves a dev build alone', () => {
         packaged = false;
         vi.stubEnv('NODE_ENV', 'development');
@@ -45,7 +45,7 @@ describe.runIf(process.platform === 'linux')('disableCoreDumps', () => {
         packaged = true;
     });
 
-    it('covers the main process and its children', () => {
+    it.runIf(process.platform === 'linux')('covers the main process and its children', () => {
         disableSelf.mockClear();
         disableFor.mockClear();
         disableCoreDumps();

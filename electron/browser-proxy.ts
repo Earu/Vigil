@@ -10,6 +10,7 @@ import {
     CLIENT_PROOF_LABEL,
     MAX_MESSAGE_BYTES,
 } from './src/browser-socket';
+import * as nodump from './native/nodump';
 
 // Native messaging proxy: browser stdio <-> the Vigil browser-integration
 // socket. The browser frames each message with a 4-byte little-endian length;
@@ -30,6 +31,9 @@ import {
 // import electron: stdout is the browser's protocol stream and the process must
 // not become the app. See the comment at the top of electron/main.ts.
 export function run(): void {
+    // main.ts routes here before app-main.ts, so disableCoreDumps never runs
+    // for this process; it holds the proxy token, so it gets the same limit
+    nodump.disableSelf();
     const socketPath = getSocketPath();
     const tokenPath = getProxyTokenPath();
     if (!socketPath || !tokenPath) process.exit(1);
