@@ -146,11 +146,14 @@ try {
     check('IPC round trip', report.platform === process.platform, String(report.platform));
     check('localStorage works on the app origin', report.storage === true, String(report.storage));
     const expectedNatives = {
-        darwin: ['pcsc', 'touchid'],
+        darwin: ['pcsc', 'touchid', 'nodump'],
         win32: ['pcsc', 'tpm', 'pipe'],
-    }[process.platform] ?? ['pcsc', 'tpm'];
+    }[process.platform] ?? ['pcsc', 'tpm', 'nodump'];
     for (const name of expectedNatives) {
         check(`the ${name} addon loaded`, report.natives?.[name] === true, JSON.stringify(report.natives));
+    }
+    if (process.platform === 'linux' || process.platform === 'darwin') {
+        check('core dumps disabled', JSON.stringify(report.coreLimit) === '[0,0]', JSON.stringify(report.coreLimit));
     }
     check('exited cleanly', boot.exit?.code === 0, JSON.stringify(boot.exit));
 

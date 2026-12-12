@@ -159,10 +159,21 @@ export function revealWindows(): void {
 export function recycleRenderer(win: BrowserWindow): void {
     if (win.isDestroyed()) return;
     const contents = win.webContents;
-    contents.once('render-process-gone', () => {
+    const reload = () => {
         if (!win.isDestroyed()) contents.reload();
-    });
-    contents.forcefullyCrashRenderer();
+    };
+    const pid = contents.getOSProcessId();
+    if (!(pid > 0)) {
+        reload();
+        return;
+    }
+    contents.once('render-process-gone', reload);
+    try {
+        process.kill(pid, 'SIGKILL');
+    } catch {
+        contents.removeListener('render-process-gone', reload);
+        reload();
+    }
 }
 
 export function lockAllWindows(): void {

@@ -15,6 +15,8 @@ import { handleFileOpen } from './src/file-operations';
 import { clearOnQuit, getPendingSecret } from './src/clipboard';
 import { hasKeysToRelease, releaseAllWindows } from './src/ssh-agent';
 import { setupLogging } from './src/logger';
+import { disableCoreDumps } from './src/core-dumps';
+import { offerDumpCleanup } from './src/dump-cleanup';
 import path from 'path';
 
 declare global {
@@ -45,6 +47,7 @@ app.setPath('userData', path.join(app.getPath('appData'), 'Vigil'));
 // rather than an Electron default; before everything else, so setup failures
 // have somewhere to go
 setupLogging();
+disableCoreDumps();
 
 // One window per vault: focus the window that has the file, hand it to a
 // window sitting on the unlock screen, or spawn a fresh window for it
@@ -135,6 +138,7 @@ app.whenReady().then(() => {
     void refreshLoginItem();
     spawnFirstWindow().then(win => {
         if (isSmokeBoot()) runSmokeBoot(win);
+        else win.webContents.once('did-finish-load', () => void offerDumpCleanup(win));
     });
 
     ["suspend", "lock-screen", "unlock-screen", "resume"].forEach(evName => {

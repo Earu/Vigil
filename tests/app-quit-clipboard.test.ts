@@ -69,6 +69,8 @@ vi.mock('../electron/src/browser-integration', () => ({ setupBrowserIntegration:
 vi.mock('../electron/src/menu', () => ({ applyApplicationMenu: vi.fn() }));
 vi.mock('../electron/src/file-operations', () => ({ handleFileOpen: vi.fn() }));
 vi.mock('../electron/src/logger', () => ({ setupLogging: vi.fn() }));
+vi.mock('../electron/src/core-dumps', () => ({ disableCoreDumps: vi.fn() }));
+vi.mock('../electron/src/dump-cleanup', () => ({ offerDumpCleanup: vi.fn() }));
 
 // The agent client has tests of its own against a real ssh-agent; here only
 // the quit hold around it is under test
