@@ -33,7 +33,9 @@ import * as nodump from './native/nodump';
 export function run(): void {
     // main.ts routes here before app-main.ts, so disableCoreDumps never runs
     // for this process; it holds the proxy token, so it gets the same limit
-    nodump.disableSelf();
+    if ((process.platform === 'linux' || process.platform === 'darwin') && !nodump.disableSelf()) {
+        console.error('Vigil: could not disable core dumps for the browser proxy');
+    }
     const socketPath = getSocketPath();
     const tokenPath = getProxyTokenPath();
     if (!socketPath || !tokenPath) process.exit(1);

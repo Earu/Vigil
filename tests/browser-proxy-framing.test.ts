@@ -247,13 +247,36 @@ describe('socket to browser', () => {
 });
 
 describe('lifecycle', () => {
-    it('limits core dumps before it reads the token', () => {
+    it.runIf(process.platform === 'linux' || process.platform === 'darwin')('limits core dumps before it reads the token', () => {
         state.disableSelf.mockClear();
         const open = vi.spyOn(fs, 'openSync');
         run();
         expect(state.disableSelf).toHaveBeenCalledOnce();
         expect(state.disableSelf.mock.invocationCallOrder[0]).toBeLessThan(open.mock.invocationCallOrder[0]);
         open.mockRestore();
+    });
+
+    it.runIf(process.platform === 'linux' || process.platform === 'darwin')('reports on stderr when core dumps stay enabled', () => {
+        state.disableSelf.mockReturnValueOnce(false);
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        run();
+        expect(error).toHaveBeenCalledWith('Vigil: could not disable core dumps for the browser proxy');
+        error.mockRestore();
+    });
+
+    it('stays quiet on Windows, where the limit does not apply', () => {
+        const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+        Object.defineProperty(process, 'platform', { value: 'win32' });
+        state.disableSelf.mockClear();
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            run();
+        } finally {
+            Object.defineProperty(process, 'platform', platform);
+        }
+        expect(state.disableSelf).not.toHaveBeenCalled();
+        expect(error).not.toHaveBeenCalled();
+        error.mockRestore();
     });
 
     it('exits with 1 when the socket errors', () => {
