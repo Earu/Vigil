@@ -23,6 +23,8 @@ interface BreachReportProps {
     expiredEntries: Array<{ entry: Entry; group: Group }>;
     isChecking: boolean;
     isCheckingEmails: boolean;
+    showCompromised: boolean;
+    showExposed: boolean;
     // Shown after unlock without the user asking; no focus ring until a key is pressed
     autoOpened?: boolean;
 }
@@ -62,9 +64,19 @@ export const BreachReport = ({
     onSelectEntry,
     isChecking,
     isCheckingEmails,
+    showCompromised,
+    showExposed,
     autoOpened = false,
 }: BreachReportProps) => {
-    const [activeTab, setActiveTab] = useState<TabType>('breached');
+    const tabs: Array<{ id: TabType; label: string }> = [
+        ...(showCompromised ? [{ id: 'breached' as const, label: `Compromised (${breachedEntries.length})` }] : []),
+        { id: 'reused', label: `Reused (${reusedEntryCount})` },
+        { id: 'weak', label: `Weak (${weakEntries.length})` },
+        ...(showExposed ? [{ id: 'emails' as const, label: `Exposed (${breachedEmailEntries.length})` }] : []),
+        { id: 'expired', label: `Expired (${expiredEntries.length})` },
+    ];
+    const [chosenTab, setActiveTab] = useState<TabType>('breached');
+    const activeTab = tabs.some(tab => tab.id === chosenTab) ? chosenTab : tabs[0].id;
     // Titles and usernames may hold {REF:...} and placeholders; the report
     // shows them the way the entry list does
     const shown = (text: string, entry: Entry) => PlaceholderService.displayField(text, entry);
@@ -75,8 +87,9 @@ export const BreachReport = ({
     const hasExpiredEntries = expiredEntries.length > 0;
     // Reuse and expiry are read straight off the model, so those tabs have
     // nothing to wait for; only the HIBP-backed ones show the spinner
-    const waiting = (isChecking || isCheckingEmails) &&
-        (activeTab === 'breached' || activeTab === 'weak' || activeTab === 'emails');
+    const waiting = activeTab === 'emails' ? isCheckingEmails && !hasBreachedEmails
+        : activeTab === 'breached' ? isChecking && !hasBreachedPasswords
+        : activeTab === 'weak' && isChecking && !hasWeakPasswords;
 
     const renderRow = (entry: Entry, group: Group, badge?: ReactNode) => (
         <button key={entry.id} type="button" className="breached-entry" onClick={() => onSelectEntry(entry)}>
@@ -140,13 +153,7 @@ export const BreachReport = ({
                 <TabStrip<TabType>
                     idPrefix="report"
                     label="Report sections"
-                    tabs={[
-                        { id: 'breached', label: `Compromised (${breachedEntries.length})` },
-                        { id: 'reused', label: `Reused (${reusedEntryCount})` },
-                        { id: 'weak', label: `Weak (${weakEntries.length})` },
-                        { id: 'emails', label: `Exposed (${breachedEmailEntries.length})` },
-                        { id: 'expired', label: `Expired (${expiredEntries.length})` },
-                    ]}
+                    tabs={tabs}
                     active={activeTab}
                     onChange={setActiveTab}
                     className="breach-report-tabs"
@@ -159,7 +166,7 @@ export const BreachReport = ({
                                 <SpinnerIcon className="spinner" />
                             </div>
                             <p className="breach-warning">
-                                {isChecking ? 'Checking passwords for breaches...' : 'Checking emails for breaches...'}
+                                {activeTab === 'emails' ? 'Checking emails for breaches...' : 'Checking passwords for breaches...'}
                             </p>
                         </div>
                     )}

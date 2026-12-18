@@ -14,6 +14,7 @@ import { BreachStatusStore } from '../../services/BreachStatusStore';
 import { EmailBreachStatusStore } from '../../services/EmailBreachStatusStore';
 import { KeepassDatabaseService } from '../../services/KeepassDatabaseService';
 import { PlaceholderService } from '../../services/PlaceholderService';
+import { userSettingsService } from '../../services/UserSettingsService';
 import './PasswordView.css';
 import { HaveIBeenPwnedService } from '../../services/HaveIBeenPwnedService';
 
@@ -50,11 +51,12 @@ export const PasswordView = ({ database, searchQuery, onDatabaseChange, showInit
 	const [breachedEmailEntries, setBreachedEmailEntries] = useState<BreachedEmailEntry[]>([]);
 	const [showBreachReport, setShowBreachReport] = useState(false);
 	const [reportOpenedManually, setReportOpenedManually] = useState(false);
-	const [isCheckingBreaches, setIsCheckingBreaches] = useState(false);
-	const [isCheckingEmails, setIsCheckingEmails] = useState(false);
+	const sweeps = useSyncExternalStore(BreachCheckService.subscribeSweeps, BreachCheckService.getSweeps);
+	const isCheckingBreaches = sweeps.passwords;
+	const isCheckingEmails = sweeps.emails;
 	// Whether a HIBP API key is stored (main-process keychain); Settings
 	// announces changes so the email report gating follows without a reload
-	const [hasHibpKey, setHasHibpKey] = useState(false);
+	const [hasHibpKey, setHasHibpKey] = useState<boolean | null>(null);
 	useEffect(() => {
 		let cancelled = false;
 		const refresh = () => {
@@ -67,6 +69,7 @@ export const PasswordView = ({ database, searchQuery, onDatabaseChange, showInit
 			window.removeEventListener('vigil-hibp-key-changed', refresh);
 		};
 	}, []);
+	const checkPasswordBreaches = useSyncExternalStore(userSettingsService.subscribe, () => userSettingsService.getCheckPasswordBreaches());
 	const [sidebarWidth, setSidebarWidth] = useState(260);
 	const [detailsWidth, setDetailsWidth] = useState(340);
 	const [isResizing, setIsResizing] = useState<'left' | 'right' | null>(null);
@@ -102,56 +105,24 @@ export const PasswordView = ({ database, searchQuery, onDatabaseChange, showInit
 	);
 
 	useEffect(() => {
-		if (showInitialBreachReport) {
-			setShowBreachReport(true);
-			setIsCheckingBreaches(true);
-			setIsCheckingEmails(true);
-		}
+		if (showInitialBreachReport) setShowBreachReport(true);
 	}, [showInitialBreachReport]);
 
 	// Title bar shield button: open the report even when nothing was found
+	const handledReportRequest = useRef(securityReportRequestId);
 	useEffect(() => {
-		if (!securityReportRequestId) return;
-		const { breached, weak } = BreachCheckService.findBreachedAndWeakEntries(database.root);
-		setBreachedEntries(breached);
-		setWeakEntries(weak);
-		if (hasHibpKey) {
-			setBreachedEmailEntries(BreachCheckService.findBreachedEmails(database.root).breached);
-		}
+		if (securityReportRequestId === handledReportRequest.current) return;
+		handledReportRequest.current = securityReportRequestId;
 		setReportOpenedManually(true);
 		setShowBreachReport(true);
-	}, [securityReportRequestId, hasHibpKey]);
+	}, [securityReportRequestId]);
 
 	useEffect(() => {
-		const updateBreachStatus = () => {
-			const { breached, weak, allEntriesCached } = BreachCheckService.findBreachedAndWeakEntries(database.root);
-			setBreachedEntries(breached);
-			setWeakEntries(weak);
-
-			// Done when there is something to show, or when every entry has a
-			// cached verdict (a clean vault would otherwise spin forever)
-			if (isCheckingBreaches && (breached.length > 0 || weak.length > 0 || allEntriesCached)) {
-				setIsCheckingBreaches(false);
-			}
-		};
-
-		const updateEmailBreachStatus = () => {
-			if (!hasHibpKey) {
-				setIsCheckingEmails(false);
-				return;
-			}
-
-			const { breached, allEmailsCached } = BreachCheckService.findBreachedEmails(database.root);
-			setBreachedEmailEntries(breached);
-
-			if (isCheckingEmails && (breached.length > 0 || allEmailsCached)) {
-				setIsCheckingEmails(false);
-			}
-		};
-
-		updateBreachStatus();
-		updateEmailBreachStatus();
-	}, [database, isCheckingBreaches, isCheckingEmails, breachStoreVersion, emailStoreVersion, hasHibpKey]);
+		const { breached, weak } = BreachCheckService.findBreachedAndWeakEntries(database.root);
+		setBreachedEntries(checkPasswordBreaches ? breached : []);
+		setWeakEntries(weak);
+		setBreachedEmailEntries(hasHibpKey ? BreachCheckService.findBreachedEmails(database.root).breached : []);
+	}, [database, breachStoreVersion, emailStoreVersion, hasHibpKey, checkPasswordBreaches]);
 
 	// Placeholder resolution ({REF:...}, {USERNAME}, ...) follows the open
 	// vault: registered while this view is mounted, cleared with it on lock
@@ -299,11 +270,6 @@ export const PasswordView = ({ database, searchQuery, onDatabaseChange, showInit
 	const closeBreachReport = () => {
 		setShowBreachReport(false);
 		setReportOpenedManually(false);
-		setBreachedEntries([]);
-		setWeakEntries([]);
-		setBreachedEmailEntries([]);
-		setIsCheckingBreaches(false);
-		setIsCheckingEmails(false);
 	};
 	const focusGridAfterReport = useRef(false);
 	const handleRevealEntry = async (entry: Entry) => {
@@ -570,6 +536,8 @@ export const PasswordView = ({ database, searchQuery, onDatabaseChange, showInit
 					expiredEntries={expiredEntries}
 					isChecking={isCheckingBreaches}
 					isCheckingEmails={isCheckingEmails}
+					showCompromised={checkPasswordBreaches}
+					showExposed={hasHibpKey === true}
 					autoOpened={!reportOpenedManually}
 					onClose={closeBreachReport}
 					onSelectEntry={handleRevealEntry}

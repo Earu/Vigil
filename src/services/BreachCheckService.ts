@@ -5,7 +5,7 @@ import { EmailBreachStatusStore } from './EmailBreachStatusStore';
 import * as kdbxweb from 'kdbxweb';
 import { KeepassDatabaseService } from './KeepassDatabaseService';
 import { PlaceholderService } from './PlaceholderService';
-import type { PasswordStrength } from './BreachStatusStore';
+import type { EntryStatus } from './BreachStatusStore';
 
 export interface HibpBreach {
     Name: string;
@@ -133,6 +133,22 @@ export class BreachCheckService {
         return this.generation === generation;
     }
 
+    private static sweeps = { passwords: false, emails: false };
+    private static sweepListeners = new Set<() => void>();
+
+    public static subscribeSweeps = (listener: () => void): (() => void) => {
+        BreachCheckService.sweepListeners.add(listener);
+        return () => BreachCheckService.sweepListeners.delete(listener);
+    };
+
+    public static getSweeps = (): { passwords: boolean; emails: boolean } => BreachCheckService.sweeps;
+
+    private static setSweeps(next: { passwords: boolean; emails: boolean }): void {
+        if (next.passwords === this.sweeps.passwords && next.emails === this.sweeps.emails) return;
+        this.sweeps = next;
+        this.sweepListeners.forEach(listener => listener());
+    }
+
     // Progress toasts are throttled: a mostly-cached sweep calls
     // incrementProgress once per entry in quick succession, and each toast
     // update is a React render cycle. Leading call paints immediately, a
@@ -148,6 +164,7 @@ export class BreachCheckService {
         // Held per session: the addresses belong to the vault that is closing
         this.emailFetchCache.clear();
         this.clearProgress();
+        this.setSweeps({ passwords: false, emails: false });
         // Whatever the sweep already learned is worth keeping; a lock must not
         // throw away results that are still sitting in a coalesced write
         BreachStatusStore.flush();
@@ -286,7 +303,7 @@ export class BreachCheckService {
         return total;
     }
 
-    public static async checkEntry(databasePath: string, entry: Entry, generation: number = this.generation): Promise<boolean> {
+    public static async checkEntry(databasePath: string, entry: Entry, generation: number = this.generation, online: boolean = true): Promise<boolean> {
         // No password (passkey-only entries): nothing to breach-check or
         // rate. Runs before the cache so stale flagged statuses get cleared
         const passwordString = typeof entry.password === 'string'
@@ -310,9 +327,25 @@ export class BreachCheckService {
         // Check cache first
         const cachedStatus = BreachStatusStore.getEntryStatus(databasePath, entry.id);
 
-        if (cachedStatus !== null) {
+        if (cachedStatus !== null && (!online || cachedStatus.pwnedChecked !== false)) {
             this.incrementProgress(entry.id);
             return cachedStatus.isPwned;
+        }
+
+        if (!online) {
+            await HaveIBeenPwnedService.preloadStrengthEstimator();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            if (!this.isCurrent(generation)) return false;
+            const emailBreaches = EmailBreachStatusStore.getEntryEmailStatus(databasePath, entry.id, entry.username, entry.modified);
+            BreachStatusStore.setEntryStatus(databasePath, entry.id, {
+                isPwned: false,
+                count: 0,
+                strength: HaveIBeenPwnedService.checkPasswordStrength(passwordString),
+                breachedEmail: emailBreaches !== null && emailBreaches.length > 0,
+                pwnedChecked: false
+            });
+            this.incrementProgress(entry.id);
+            return false;
         }
 
         // If not in cache or expired, check the password
@@ -345,17 +378,18 @@ export class BreachCheckService {
     // Entries' (the synthetic label of the root model group): a real group
     // the user named that must not reset a running sweep's progress and
     // caches when the walk reaches it
-    public static async checkGroup(databasePath: string, group: Group): Promise<boolean> {
+    public static async checkGroup(databasePath: string, group: Group, online: boolean = true): Promise<boolean> {
         // Captured, never bumped: the password and email sweeps run together
         // for one unlock and must share a generation, so only a lock ends them
         const generation = this.generation;
-        const totalEntries = this.countTotalEntries(group);
+        const totalEntries = online ? this.countTotalEntries(group) : 0;
         this.countedEntries.clear();
         this.progress = { checked: 0, total: totalEntries };
-        this.updateProgressToast();
+        if (online) this.updateProgressToast();
+        this.setSweeps({ ...this.sweeps, passwords: true });
 
         try {
-            const hasBreached = await this.walkGroup(databasePath, group, generation);
+            const hasBreached = await this.walkGroup(databasePath, group, generation, online);
 
             if (this.isCurrent(generation)) {
                 this.countedEntries.clear();
@@ -372,17 +406,20 @@ export class BreachCheckService {
         } finally {
             // The sweep wrote one status per entry through the coalescing
             // timer; settle them however it ended
-            if (this.isCurrent(generation)) BreachStatusStore.flush();
+            if (this.isCurrent(generation)) {
+                BreachStatusStore.flush();
+                this.setSweeps({ ...this.sweeps, passwords: false });
+            }
         }
     }
 
-    private static async walkGroup(databasePath: string, group: Group, generation: number): Promise<boolean> {
+    private static async walkGroup(databasePath: string, group: Group, generation: number, online: boolean): Promise<boolean> {
         let hasBreached = false;
 
         // Check entries with a small pool; the range API tolerates it
         await this.runPool(group.entries, generation, async (entry) => {
             try {
-                const isBreached = await this.checkEntry(databasePath, entry, generation);
+                const isBreached = await this.checkEntry(databasePath, entry, generation, online);
                 hasBreached = hasBreached || isBreached;
             } catch (error) {
                 // Continue checking other entries even if one fails
@@ -399,7 +436,7 @@ export class BreachCheckService {
                 return false;
             }
             try {
-                const isBreached = await this.walkGroup(databasePath, subgroup, generation);
+                const isBreached = await this.walkGroup(databasePath, subgroup, generation, online);
                 hasBreached = hasBreached || isBreached;
             } catch (error) {
                 // Continue checking other groups even if one fails
@@ -410,7 +447,7 @@ export class BreachCheckService {
         return hasBreached;
     }
 
-    public static getEntryBreachStatus(databasePath: string, entryId: string): { isPwned: boolean; count: number; strength: PasswordStrength | null; breachedEmail?: boolean } | null {
+    public static getEntryBreachStatus(databasePath: string, entryId: string): EntryStatus | null {
         return BreachStatusStore.getEntryStatus(databasePath, entryId);
     }
 
@@ -556,7 +593,7 @@ export class BreachCheckService {
         BreachStatusStore.clearDatabase(databasePath);
     }
 
-    public static findBreachedAndWeakEntries(group: Group, parentGroup: Group = group): BreachCheckResult {
+    public static findBreachedAndWeakEntries(group: Group, parentGroup: Group = group, requirePwnedCheck: boolean = true): BreachCheckResult {
         const databasePath = KeepassDatabaseService.getPath();
         if (!databasePath) return {
             breached: [],
@@ -599,8 +636,10 @@ export class BreachCheckService {
             const status = BreachStatusStore.getEntryStatus(databasePath, entry.id);
             hasCheckedEntries = true;
 
-            if (status === null) {
+            if (status === null || (requirePwnedCheck && status.pwnedChecked === false)) {
                 allEntriesCached = false;
+            }
+            if (status === null) {
                 return;
             }
 
@@ -622,7 +661,7 @@ export class BreachCheckService {
 
         // Check subgroups
         group.groups.forEach(subgroup => {
-            const subResults = this.findBreachedAndWeakEntries(subgroup, subgroup);
+            const subResults = this.findBreachedAndWeakEntries(subgroup, subgroup, requirePwnedCheck);
             breached.push(...subResults.breached);
             weak.push(...subResults.weak);
             hasCheckedEntries = hasCheckedEntries || subResults.hasCheckedEntries;
@@ -727,6 +766,7 @@ export class BreachCheckService {
         this.countedEmails.clear();
         this.emailProgress = { checked: 0, total: totalEntries };
         this.updateProgressToast();
+        this.setSweeps({ ...this.sweeps, emails: true });
 
         try {
             const hasBreached = await this.walkGroupEmails(databasePath, group, generation);
@@ -748,6 +788,7 @@ export class BreachCheckService {
             if (this.isCurrent(generation)) {
                 EmailBreachStatusStore.flush();
                 BreachStatusStore.flush();
+                this.setSweeps({ ...this.sweeps, emails: false });
             }
         }
     }

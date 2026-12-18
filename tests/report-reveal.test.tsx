@@ -43,7 +43,7 @@ function makeModel(): Database {
     return { name: 'db', groups: [], root };
 }
 
-const Host = ({ onSearch, onReportOpen }: { onSearch: (q: string) => void; onReportOpen: (open: boolean) => void }) => {
+const Host = ({ onSearch, onReportOpen, requestId = 1 }: { onSearch: (q: string) => void; onReportOpen: (open: boolean) => void; requestId?: number }) => {
     const [query, setQuery] = useState('zzz');
     const [database] = useState(makeModel);
     return (
@@ -51,7 +51,7 @@ const Host = ({ onSearch, onReportOpen }: { onSearch: (q: string) => void; onRep
             database={database}
             searchQuery={query}
             onDatabaseChange={async () => true}
-            securityReportRequestId={1}
+            securityReportRequestId={requestId}
             onSecurityReportOpenChange={onReportOpen}
             entryDirty={{ current: false }}
             saveFailed={{ current: false }}
@@ -67,6 +67,8 @@ describe('clicking an entry in the security report', () => {
         const onReportOpen = vi.fn();
         const utils = render(<Host onSearch={onSearch} onReportOpen={onReportOpen} />);
         await act(async () => {});
+        utils.rerender(<Host onSearch={onSearch} onReportOpen={onReportOpen} requestId={2} />);
+        await act(async () => {});
 
         const dialog = utils.getByRole('dialog');
         expect(onReportOpen).toHaveBeenLastCalledWith(true);
@@ -80,5 +82,14 @@ describe('clicking an entry in the security report', () => {
         expect(utils.getByRole('row', { selected: true }).textContent).toContain('Beta');
         expect(utils.queryByTitle('Edit entry')).not.toBeNull();
         expect(document.activeElement?.getAttribute('aria-label')).toBe('Entries');
+    });
+
+    it('stays closed when the view remounts after an earlier request', async () => {
+        const onReportOpen = vi.fn();
+        const utils = render(<Host onSearch={vi.fn()} onReportOpen={onReportOpen} requestId={3} />);
+        await act(async () => {});
+
+        expect(utils.queryByRole('dialog')).toBeNull();
+        expect(onReportOpen).not.toHaveBeenCalledWith(true);
     });
 });

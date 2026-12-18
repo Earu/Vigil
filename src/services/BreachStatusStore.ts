@@ -15,6 +15,15 @@ interface BreachStatus {
     strength: PasswordStrength | null;
     timestamp: number;
     breachedEmail?: boolean;
+    pwnedChecked?: boolean;
+}
+
+export interface EntryStatus {
+    isPwned: boolean;
+    count: number;
+    strength: PasswordStrength | null;
+    breachedEmail?: boolean;
+    pwnedChecked?: boolean;
 }
 
 interface EntryBreachStatus {
@@ -115,7 +124,7 @@ export class BreachStatusStore {
         if (this.pending) this.persist();
     }
 
-    public static setEntryStatus(databasePath: string, entryId: string, status: { isPwned: boolean; count: number; strength: PasswordStrength | null; breachedEmail?: boolean }): void {
+    public static setEntryStatus(databasePath: string, entryId: string, status: EntryStatus): void {
         const store = this.getStore();
         if (!store[databasePath]) {
             store[databasePath] = {};
@@ -129,7 +138,7 @@ export class BreachStatusStore {
         this.markChanged();
     }
 
-    public static getEntryStatus(databasePath: string, entryId: string): { isPwned: boolean; count: number; strength: PasswordStrength | null; breachedEmail?: boolean } | null {
+    public static getEntryStatus(databasePath: string, entryId: string): EntryStatus | null {
         const status = this.getStore()[databasePath]?.[entryId];
 
         if (!status) {
@@ -142,8 +151,8 @@ export class BreachStatusStore {
             return null;
         }
 
-        const { isPwned, count, strength, breachedEmail } = status;
-        return { isPwned, count, strength, breachedEmail };
+        const { isPwned, count, strength, breachedEmail, pwnedChecked } = status;
+        return { isPwned, count, strength, breachedEmail, pwnedChecked };
     }
 
     // The clears below are user or lifecycle driven rather than part of a

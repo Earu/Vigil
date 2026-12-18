@@ -247,13 +247,14 @@ export const PasswordForm = ({
     }, [selectedFile, passwordInputRef]);
 
     const startBreachCheck = async (database: Database, _db: kdbxweb.Kdbx, databasePath: string) => {
+        const online = userSettingsService.getCheckPasswordBreaches();
         // Check cache status
         const {
             breached: breachedPasswords,
             weak: weakPasswords,
             hasCheckedEntries: hasCheckedPasswordEntries,
             allEntriesCached: allPasswordEntriesCached
-        } = BreachCheckService.findBreachedAndWeakEntries(database.root);
+        } = BreachCheckService.findBreachedAndWeakEntries(database.root, database.root, online);
 
         const {
             breached: breachedEmails,
@@ -268,10 +269,9 @@ export const PasswordForm = ({
 
         // Run both checks in parallel if needed
         await Promise.all([
-            // Check passwords, unless the user opted out of the online sweep
             (async () => {
-                if (userSettingsService.getCheckPasswordBreaches() && hasCheckedPasswordEntries && !allPasswordEntriesCached) {
-                    const hasBreaches = await BreachCheckService.checkGroup(databasePath, database.root);
+                if (hasCheckedPasswordEntries && !allPasswordEntriesCached) {
+                    const hasBreaches = await BreachCheckService.checkGroup(databasePath, database.root, online);
                     if (hasBreaches && KeepassDatabaseService.getPath() === databasePath) {
                         window.electron?.showNotification({
                             title: 'Password Security Alert',
