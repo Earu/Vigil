@@ -1,13 +1,6 @@
 import AppKit
 import AuthenticationServices
-import LocalAuthentication
 import os
-
-private enum Verification {
-    case verified
-    case skipped
-    case refused(ASExtensionError.Code)
-}
 
 @objc(VigilCredentialProviderViewController)
 final class CredentialProviderViewController: ASCredentialProviderViewController {
@@ -56,11 +49,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
             "clientDataHash": requestParameters.clientDataHash.base64EncodedString(),
             "allowCredentials": requestParameters.allowedCredentials.map { $0.base64EncodedString() },
         ]
-        forward(
-            request,
-            verification: requestParameters.userVerificationPreference,
-            reason: "use a passkey for \(requestParameters.relyingPartyIdentifier)"
-        ) { reply in
+        forward(request, verification: requestParameters.userVerificationPreference) { reply in
             guard let credentialID = Self.bytes(reply["credentialId"]),
                   let userHandle = Self.bytes(reply["userHandle"]),
                   let authenticatorData = Self.bytes(reply["authenticatorData"]),
@@ -93,11 +82,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 $0.credentialID.base64EncodedString()
             }
         }
-        forward(
-            message,
-            verification: request.userVerificationPreference,
-            reason: "save a passkey for \(identity.relyingPartyIdentifier)"
-        ) { reply in
+        forward(message, verification: request.userVerificationPreference) { reply in
             guard let credentialID = Self.bytes(reply["credentialId"]),
                   let attestationObject = Self.bytes(reply["attestationObject"])
             else { return self.fail(.failed) }
@@ -120,7 +105,6 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private func forward(
         _ request: [String: Any],
         verification: ASAuthorizationPublicKeyCredentialUserVerificationPreference,
-        reason: String,
         then complete: @escaping ([String: Any]) -> Void
     ) {
         let session = ProviderSession()
@@ -131,13 +115,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
         Task {
             var message = request
-            switch await Self.verifyUser(verification, reason: reason) {
-            case .verified: message["userVerified"] = true
-            case .skipped: message["userVerified"] = false
-            case .refused(let code):
-                self.session = nil
-                return fail(code)
-            }
+            message["userVerified"] = false
+            message["verifyUser"] = verification != .discouraged
             guard let body = try? JSONSerialization.data(withJSONObject: message) else { return fail(.failed) }
             let result = await Self.perform(session, body: body, hostApp: hostApp, status: status)
             self.session = nil
@@ -154,31 +133,6 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 Self.log.error("Request failed: \(String(describing: error), privacy: .public)")
                 fail(.failed)
             }
-        }
-    }
-
-    // Touch ID or the device password, unless the site asked for no
-    // verification. Vigil sets the UV flag only when this ran, so a site that
-    // requires it gets a real check rather than the click in Vigil's dialog.
-    // A Mac that can do neither still serves a site that merely prefers it
-    private nonisolated static func verifyUser(
-        _ preference: ASAuthorizationPublicKeyCredentialUserVerificationPreference,
-        reason: String
-    ) async -> Verification {
-        if preference == .discouraged { return .skipped }
-        let context = LAContext()
-        var unavailable: NSError?
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &unavailable) else {
-            return preference == .required ? .refused(.failed) : .skipped
-        }
-        do {
-            try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
-            return .verified
-        } catch let error as LAError where [.userCancel, .systemCancel, .appCancel].contains(error.code) {
-            return .refused(.userCanceled)
-        } catch {
-            log.error("User verification failed: \(String(describing: error), privacy: .public)")
-            return .refused(.failed)
         }
     }
 

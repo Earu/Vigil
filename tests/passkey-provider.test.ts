@@ -252,13 +252,15 @@ describe('provider registration and assertion', () => {
         expect(second).toEqual({ error: 'excluded' });
     });
 
-    it('names the entry a registration for the same account replaces', async () => {
+    it('preselects the entry a registration for the same account replaces', async () => {
         const db = makeDb();
         await register(db);
+        const stored = PasskeyService.passkeyEntries(db, rpId)[0].entry;
         const again = await PasskeyService.providerRegister(db, await parseRegister());
         expect('error' in again).toBe(false);
         if ('error' in again) return;
-        expect(again.replaces).toEqual({ title: 'example.com (Passkey)', username: 'alice' });
+        expect(again.targets.selected).toBe(stored.uuid.id);
+        expect(again.targets.suggestions[0]).toMatchObject({ title: 'example.com (Passkey)', passkey: { username: 'alice' } });
         again.store();
         expect(PasskeyService.passkeyEntries(db, rpId)).toHaveLength(1);
     });
@@ -341,12 +343,32 @@ describe('provider requests through BrowserIntegrationService', () => {
 
     it('asks for consent, saves, and returns the new credential', async () => {
         const db = makeDb();
-        const { ctx, asked, saves } = context(db, () => 'ok');
+        const { ctx, asked, saves } = context(db, (request) => request.kind === 'register' ? request.targets.selected : null);
         const reply = await BrowserIntegrationService.handleRequest('provider-passkey-register', registerMessage(), ctx);
         expect(reply.credentialId).toBeTypeOf('string');
         expect(reply.attestationObject).toBeTypeOf('string');
-        expect(asked).toEqual([{ kind: 'register', rpId, origin: 'https://example.com', username: 'alice', replaces: undefined }]);
+        expect(asked).toEqual([{
+            kind: 'register', rpId, origin: 'https://example.com', username: 'alice',
+            targets: { suggestions: [], selected: 'new', sameAccount: undefined },
+        }]);
         expect(saves()).toBe(1);
+    });
+
+    it('stores into the entry the user picked', async () => {
+        const db = makeDb();
+        const picked = db.createEntry(db.getDefaultGroup());
+        picked.fields.set('Title', 'Somewhere else');
+        const { ctx } = context(db, () => picked.uuid.id);
+        const reply = await BrowserIntegrationService.handleRequest('provider-passkey-register', registerMessage(), ctx);
+        expect(reply.credentialId).toBeTypeOf('string');
+        expect(PasskeyService.passkeyEntries(db, rpId).map(e => e.entry)).toEqual([picked]);
+    });
+
+    it('fails without saving when the picked entry is gone', async () => {
+        const db = makeDb();
+        const { ctx, saves } = context(db, () => 'gone');
+        expect(await BrowserIntegrationService.handleRequest('provider-passkey-register', registerMessage(), ctx)).toEqual({ error: 'failed' });
+        expect(saves()).toBe(0);
     });
 
     it('stores nothing when consent is refused', async () => {
@@ -385,7 +407,7 @@ describe('provider requests through BrowserIntegrationService', () => {
 
     it('writes nothing when the request was cancelled before the approval landed', async () => {
         const db = makeDb();
-        const { ctx, saves } = context(db, () => 'ok');
+        const { ctx, saves } = context(db, () => 'new');
         const reply = await BrowserIntegrationService.handleRequest('provider-passkey-register', registerMessage(),
             { ...ctx, isCancelled: () => true });
         expect(reply).toEqual({ error: 'cancelled' });
@@ -416,7 +438,7 @@ describe('provider requests through BrowserIntegrationService', () => {
 
     it('marks a verified registration in its attestation', async () => {
         const db = makeDb();
-        const { ctx } = context(db, () => 'ok');
+        const { ctx } = context(db, () => 'new');
         const reply = await BrowserIntegrationService.handleRequest('provider-passkey-register',
             registerMessage({ userVerified: false, verifyUser: true }),
             { ...ctx, userVerificationMethod: async () => 'password' as const });

@@ -6,7 +6,7 @@ import { PlaceholderService, uuidBase64ToHex } from './PlaceholderService';
 import { TotpService } from './TotpService';
 import { PasswordGeneratorService } from './PasswordGeneratorService';
 import { PassphraseService } from './PassphraseService';
-import { PasskeyService, PasskeyEntryInfo, PASSKEY_ERRORS, parseProviderRequest } from './PasskeyService';
+import { PasskeyService, PasskeyEntryInfo, PasskeyTargets, PASSKEY_ERRORS, parseProviderRequest } from './PasskeyService';
 import { isPublicSuffix } from './PublicSuffix';
 import { userSettingsService } from './UserSettingsService';
 
@@ -50,9 +50,7 @@ export interface PasskeyConsentRequest {
     origin: string;
     username?: string;
     verification?: UserVerificationMethod;
-    // register: the entry whose passkey this registration overwrites, when
-    // the database already holds one for the same account
-    replaces?: { title: string; username: string };
+    targets?: PasskeyTargets;
     // get: matching credentials the user picks from
     entries?: Array<{ title: string; username: string; credentialId: string }>;
 }
@@ -638,13 +636,13 @@ export class BrowserIntegrationService {
                     rpId: result.rpId!,
                     origin: payload.origin,
                     username: result.username,
-                    replaces: result.replaces,
+                    targets: result.targets,
                 });
                 if (this.lockedMeanwhile(ctx)) return { errorCode: ERROR_DATABASE_NOT_OPENED };
                 if (!consent || ctx.isCancelled?.()) {
                     return { response: { errorCode: PASSKEY_ERRORS.REQUEST_CANCELED } };
                 }
-                result.store();
+                if (!result.store(consent)) return { response: { errorCode: PASSKEY_ERRORS.UNKNOWN_ERROR } };
                 try {
                     await ctx.saveDatabase();
                 } catch {
@@ -724,11 +722,11 @@ export class BrowserIntegrationService {
                     rpId: request.rpId,
                     origin,
                     username: request.userName,
-                    replaces: result.replaces,
+                    targets: result.targets,
                     verification,
                 });
                 if (this.lockedMeanwhile(ctx) || !consent || ctx.isCancelled?.()) return { error: 'cancelled' };
-                result.store();
+                if (!result.store(consent)) return { error: 'failed' };
                 try {
                     await ctx.saveDatabase();
                 } catch {

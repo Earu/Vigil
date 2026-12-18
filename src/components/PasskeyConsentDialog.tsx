@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { PasskeyConsentRequest, UserVerificationMethod } from '../services/BrowserIntegrationService';
-import { normalizeOrigin, originMatchesRpId } from '../services/PasskeyService';
+import { NEW_ENTRY_TARGET, normalizeOrigin, originMatchesRpId, PasskeyTarget } from '../services/PasskeyService';
 import { QUICK_UNLOCK_NAMES } from '../services/QuickUnlockMethods';
 import type { UserVerificationResult } from '../services/UserVerification';
 import { Modal } from './Modal';
@@ -8,11 +8,26 @@ import './PasskeyConsentDialog.css';
 
 interface PasskeyConsentDialogProps {
     request: PasskeyConsentRequest;
-    // register: any non-null string approves; get: the chosen credentialId
-    onSubmit: (credentialId: string) => void;
+    onSubmit: (answer: string) => void;
     onCancel: () => void;
     verify?: (method: UserVerificationMethod, input: string) => Promise<UserVerificationResult>;
+    searchEntries?: (query: string) => PasskeyTarget[];
 }
+
+const TargetRow = ({ target, checked, onSelect }: { target: PasskeyTarget; checked: boolean; onSelect: () => void }) => (
+    <label className="passkey-entry-row">
+        <input type="radio" name="passkey-target" checked={checked} onChange={onSelect} />
+        <span className="passkey-target-text">
+            <span className="passkey-entry-title">{target.title || 'Untitled'}</span>
+            {(target.username || target.host) && (
+                <span className="passkey-target-detail">
+                    {[target.username, target.host].filter(Boolean).join(' · ')}
+                </span>
+            )}
+        </span>
+        {target.passkey && <span className="passkey-target-badge">Has a passkey</span>}
+    </label>
+);
 
 const VERIFY_PROMPTS: Record<UserVerificationMethod, string> = {
     password: 'Enter your master password to continue',
@@ -21,7 +36,7 @@ const VERIFY_PROMPTS: Record<UserVerificationMethod, string> = {
     'windows-hello': `Confirm with ${QUICK_UNLOCK_NAMES['windows-hello']} to continue`,
 };
 
-export const PasskeyConsentDialog = ({ request, onSubmit, onCancel, verify }: PasskeyConsentDialogProps) => {
+export const PasskeyConsentDialog = ({ request, onSubmit, onCancel, verify, searchEntries }: PasskeyConsentDialogProps) => {
     const entries = request.entries ?? [];
     const [selected, setSelected] = useState(entries[0]?.credentialId ?? '');
     const [method, setMethod] = useState<UserVerificationMethod | undefined>(request.verification);
@@ -31,10 +46,24 @@ export const PasskeyConsentDialog = ({ request, onSubmit, onCancel, verify }: Pa
     const needsInput = method === 'password' || method === 'pin';
 
     const isRegister = request.kind === 'register';
-    // A registration for an account this database already holds a passkey
-    // for replaces it: the old key stops signing in once the new one is
-    // stored, so the dialog says which entry that is, as KeePassXC does
-    const replaces = isRegister ? request.replaces : undefined;
+    const denyRef = useRef<HTMLButtonElement>(null);
+    const targets = isRegister ? request.targets : undefined;
+    const suggestions = targets?.suggestions ?? [];
+    const [target, setTarget] = useState(targets?.selected ?? NEW_ENTRY_TARGET);
+    const [picked, setPicked] = useState<PasskeyTarget | undefined>(
+        suggestions.find(s => s.uuid === targets?.selected));
+    const [query, setQuery] = useState('');
+    const results = useMemo(() => {
+        if (!isRegister || !searchEntries || !query.trim()) return [];
+        const shown = new Set(suggestions.map(s => s.uuid));
+        return searchEntries(query).filter(r => !shown.has(r.uuid));
+    }, [isRegister, searchEntries, query, suggestions]);
+    const choose = (next?: PasskeyTarget) => {
+        setTarget(next ? next.uuid : NEW_ENTRY_TARGET);
+        setPicked(next);
+    };
+    const overwrites = picked?.passkey;
+    const sameAccount = !!picked && picked.uuid === targets?.sameAccount;
 
     // Naming the relying party is enough while the page asking belongs to it,
     // which is what the site's own domain being the rpId or a subdomain of it
@@ -52,7 +81,7 @@ export const PasskeyConsentDialog = ({ request, onSubmit, onCancel, verify }: Pa
     const shownOrigin = normalizeOrigin(request.origin) ?? request.origin.slice(0, 253);
     const foreignOrigin = originMatchesRpId(request.origin, request.rpId) ? null : shownOrigin;
 
-    const answer = isRegister ? 'approved' : selected;
+    const answer = isRegister ? target : selected;
     const approve = async () => {
         if (!isRegister && !selected) return;
         if (!method) {
@@ -74,21 +103,20 @@ export const PasskeyConsentDialog = ({ request, onSubmit, onCancel, verify }: Pa
     };
 
     return (
-        <Modal overlayClassName="pairing-overlay" quietInitialFocus className="pairing-dialog passkey-dialog" labelledBy="passkey-title" onClose={onCancel}>
-                <h3 id="passkey-title">{isRegister ? (replaces ? 'Replace Passkey' : 'Create Passkey') : 'Use Passkey'}</h3>
-                {isRegister && replaces ? (
-                    <p>
-                        <strong>{request.rpId}</strong> wants to create a passkey
-                        {request.username ? <> for <strong>{request.username}</strong></> : null},
-                        and this database already holds one for that account in <strong>{replaces.title}</strong>.
-                        Continuing replaces it: the current passkey stops working for this site,
-                        and the old key remains only in the entry's history.
-                    </p>
-                ) : isRegister ? (
+        <Modal
+            overlayClassName="pairing-overlay"
+            quietInitialFocus
+            initialFocus={isRegister ? denyRef : 'first'}
+            className="pairing-dialog passkey-dialog"
+            labelledBy="passkey-title"
+            onClose={onCancel}
+        >
+                <h3 id="passkey-title">{isRegister ? (overwrites ? 'Replace Passkey' : 'Create Passkey') : 'Use Passkey'}</h3>
+                {isRegister ? (
                     <p>
                         <strong>{request.rpId}</strong> wants to create a passkey
                         {request.username ? <> for <strong>{request.username}</strong></> : null}.
-                        It will be stored in this database.
+                        Choose where to save it.
                     </p>
                 ) : (
                     <p>
@@ -101,6 +129,67 @@ export const PasskeyConsentDialog = ({ request, onSubmit, onCancel, verify }: Pa
                         The page asking is <strong>{foreignOrigin}</strong>, which is not part
                         of {request.rpId}. It claims {request.rpId} allows it to sign in on its
                         behalf. Deny unless you know the two sites belong together.
+                    </p>
+                )}
+                {isRegister && (
+                    <div className="passkey-targets">
+                        <div className="passkey-entry-list">
+                            <label className="passkey-entry-row">
+                                <input
+                                    type="radio"
+                                    name="passkey-target"
+                                    checked={target === NEW_ENTRY_TARGET}
+                                    onChange={() => choose(undefined)}
+                                />
+                                <span className="passkey-entry-title">New entry</span>
+                            </label>
+                            {suggestions.map((s) => (
+                                <TargetRow key={s.uuid} target={s} checked={target === s.uuid} onSelect={() => choose(s)} />
+                            ))}
+                            {picked && !suggestions.some(s => s.uuid === picked.uuid) && !results.some(r => r.uuid === picked.uuid) && (
+                                <TargetRow target={picked} checked onSelect={() => choose(picked)} />
+                            )}
+                        </div>
+                        {searchEntries && (
+                            <input
+                                type="search"
+                                className="pairing-name-input"
+                                placeholder="Search for another entry"
+                                aria-label="Search for another entry"
+                                autoComplete="off"
+                                value={query}
+                                onChange={(e) => setQuery(e.target.value)}
+                            />
+                        )}
+                        {results.length > 0 && (
+                            <div className="passkey-entry-list">
+                                {results.map((r) => (
+                                    <TargetRow key={r.uuid} target={r} checked={target === r.uuid} onSelect={() => choose(r)} />
+                                ))}
+                            </div>
+                        )}
+                        {query.trim() && results.length === 0 && (
+                            <p className="passkey-target-empty">No other entries match</p>
+                        )}
+                    </div>
+                )}
+                {isRegister && picked && overwrites && (
+                    <p className="passkey-origin-warning">
+                        {sameAccount ? (
+                            <>
+                                <strong>{picked.title}</strong> already holds your passkey for this account.
+                                Continuing replaces it: the current passkey stops working for this site,
+                                and the old key remains only in the entry's history.
+                            </>
+                        ) : (
+                            <>
+                                <strong>{picked.title}</strong> already holds a passkey
+                                for <strong>{overwrites.relyingParty || 'another site'}</strong>
+                                {overwrites.username ? <> ({overwrites.username})</> : null}.
+                                Continuing replaces it: that passkey stops working,
+                                and the old key remains only in the entry's history.
+                            </>
+                        )}
                     </p>
                 )}
                 {!isRegister && entries.length > 0 && (
@@ -143,13 +232,13 @@ export const PasskeyConsentDialog = ({ request, onSubmit, onCancel, verify }: Pa
                 )}
                 {error && <p className="passkey-verify-error" role="alert">{error}</p>}
                 <div className="pairing-actions">
-                    <button className="pairing-cancel-button" onClick={onCancel}>Deny</button>
+                    <button ref={denyRef} className="pairing-cancel-button" onClick={onCancel}>Deny</button>
                     <button
                         className="pairing-allow-button"
                         disabled={(!isRegister && !selected) || verifying || (needsInput && !secret)}
                         onClick={() => void approve()}
                     >
-                        {isRegister ? (replaces ? 'Replace' : 'Create') : 'Sign in'}
+                        {isRegister ? (overwrites ? 'Replace' : 'Create') : 'Sign in'}
                     </button>
                 </div>
         </Modal>

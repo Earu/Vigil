@@ -6,6 +6,7 @@ import {
     PASSKEY_ATTRIBUTES,
     PASSKEY_ERRORS,
     PASSKEYS_GROUP_NAME,
+    NEW_ENTRY_TARGET,
     b64urlEncode,
     b64urlDecode,
     ecdsaRawToDer,
@@ -194,20 +195,23 @@ describe('options a page can send that refuse to become strings', () => {
         expect(res).toEqual({ errorCode: PASSKEY_ERRORS.INVALID_CHALLENGE });
     });
 
-    // Registering again for the same account overwrites that entry's key,
-    // so the caller is told which entry, for the consent dialog to name
-    it('names the entry a repeat registration for the same account would replace', async () => {
+    it('preselects the entry a repeat registration for the same account would replace', async () => {
         const db = makeDb();
         const first = await PasskeyService.register(db, creationOptions(), origin, undefined);
-        expect(first.replaces).toBeUndefined();
+        expect(first.targets).toEqual({ suggestions: [], selected: NEW_ENTRY_TARGET, sameAccount: undefined });
         first.store!();
+        const stored = PasskeyService.passkeyEntries(db, rpId)[0].entry;
 
         const again = await PasskeyService.register(db, creationOptions(), origin, undefined);
-        expect(again.replaces).toEqual({ title: 'Example (Passkey)', username: 'alice' });
+        expect(again.targets!.selected).toBe(stored.uuid.id);
+        expect(again.targets!.sameAccount).toBe(stored.uuid.id);
+        expect(again.targets!.suggestions[0]).toMatchObject({
+            uuid: stored.uuid.id, title: 'Example (Passkey)', passkey: { relyingParty: rpId, username: 'alice' },
+        });
 
         const otherUser = await PasskeyService.register(db, creationOptions({ user: { id: b64urlEncode(new Uint8Array([9, 9])), name: 'bob', displayName: 'Bob' } }), origin, undefined);
-        expect(otherUser.replaces).toBeUndefined();
-        // Storing the repeat replaces rather than duplicates
+        expect(otherUser.targets!.selected).toBe(NEW_ENTRY_TARGET);
+        expect(otherUser.targets!.sameAccount).toBeUndefined();
         again.store!();
         expect(PasskeyService.passkeyEntries(db, rpId)).toHaveLength(1);
         expect(PasskeyService.passkeyEntries(db, rpId)[0].credentialId).toBe(again.response.id);
@@ -373,6 +377,96 @@ describe('register stores a compatible entry', () => {
         (await PasskeyService.register(db, creationOptions(), origin, undefined)).store!();
         expect(group.entries).toHaveLength(1);
         expect(group.entries[0].history.length).toBe(1);
+    });
+});
+
+describe('register picks the entry to store into', () => {
+    const login = (db: kdbxweb.Kdbx, title: string, username: string, url: string) => {
+        const entry = db.createEntry(db.getDefaultGroup());
+        entry.fields.set('Title', title);
+        entry.fields.set('UserName', username);
+        entry.fields.set('URL', url);
+        return entry;
+    };
+
+    it('stores a new entry in a group named Passkeys', async () => {
+        const db = makeDb();
+        (await PasskeyService.register(db, creationOptions(), origin, undefined)).store!(NEW_ENTRY_TARGET);
+        expect(PASSKEYS_GROUP_NAME).toBe('Passkeys');
+        expect(db.getDefaultGroup().groups.find(g => g.name === 'Passkeys')!.entries).toHaveLength(1);
+    });
+
+    it('preselects the login for the same site and username and stores into it', async () => {
+        const db = makeDb();
+        const other = login(db, 'Example other', 'bob', 'https://example.com');
+        const match = login(db, 'Example', 'Alice', 'https://www.example.com/login');
+        login(db, 'Elsewhere', 'alice', 'https://example.org');
+
+        const res = await PasskeyService.register(db, creationOptions(), origin, undefined);
+        expect(res.targets!.selected).toBe(match.uuid.id);
+        expect(res.targets!.suggestions.map(s => s.uuid)).toEqual([match.uuid.id, other.uuid.id]);
+        expect(res.targets!.suggestions[0]).toEqual({
+            uuid: match.uuid.id, title: 'Example', username: 'Alice', host: 'example.com', passkey: undefined,
+        });
+
+        expect(res.store!(res.targets!.selected)).toBe(true);
+        expect(match.fields.get('Title')).toBe('Example');
+        expect(match.fields.get('URL')).toBe('https://www.example.com/login');
+        expect(match.fields.get(PASSKEY_ATTRIBUTES.relyingParty)).toBe(rpId);
+        expect(match.tags).toContain('Passkey');
+        expect(match.history).toHaveLength(1);
+        expect(db.getDefaultGroup().groups.find(g => g.name === PASSKEYS_GROUP_NAME)).toBeUndefined();
+        expect(PasskeyService.passkeyEntries(db, rpId).map(e => e.entry)).toEqual([match]);
+    });
+
+    it('suggests subdomain and scheme-less logins but not recycled ones or other sites', async () => {
+        const db = makeDb();
+        const sub = login(db, 'Sub', 'carol', 'login.example.com');
+        const recycled = login(db, 'Old', 'alice', 'https://example.com');
+        db.remove(recycled);
+        login(db, 'Lookalike', 'alice', 'https://notexample.com');
+
+        const res = await PasskeyService.register(db, creationOptions(), origin, undefined);
+        expect(res.targets!.suggestions.map(s => s.uuid)).toEqual([sub.uuid.id]);
+        expect(res.targets!.selected).toBe(NEW_ENTRY_TARGET);
+        expect(res.store!(recycled.uuid.id)).toBe(false);
+        expect(recycled.fields.has(PASSKEY_ATTRIBUTES.privateKeyPem)).toBe(false);
+    });
+
+    it('overwrites a passkey for another site, keeping the old one in history', async () => {
+        const db = makeDb();
+        const entry = login(db, 'Shared', 'alice', 'https://example.com');
+        entry.fields.set(PASSKEY_ATTRIBUTES.relyingParty, 'other.com');
+        entry.fields.set(PASSKEY_ATTRIBUTES.username, 'al');
+        entry.fields.set(PASSKEY_ATTRIBUTES.generatedUserId, 'c3Ryb25nYm94');
+        entry.fields.set(PASSKEY_ATTRIBUTES.privateKeyPem, kdbxweb.ProtectedValue.fromString('-----BEGIN PRIVATE KEY-----'));
+
+        const res = await PasskeyService.register(db, creationOptions(), origin, undefined);
+        expect(res.targets!.suggestions[0].passkey).toEqual({ relyingParty: 'other.com', username: 'al' });
+        expect(res.targets!.selected).toBe(NEW_ENTRY_TARGET);
+
+        expect(res.store!(entry.uuid.id)).toBe(true);
+        expect(entry.fields.get(PASSKEY_ATTRIBUTES.relyingParty)).toBe(rpId);
+        expect(entry.fields.has(PASSKEY_ATTRIBUTES.generatedUserId)).toBe(false);
+        expect(PasskeyService.passkeyEntries(db, rpId)[0].credentialId).toBe(res.response.id);
+        expect(entry.history[0].fields.get(PASSKEY_ATTRIBUTES.relyingParty)).toBe('other.com');
+    });
+
+    it('writes nothing for an entry that does not exist', async () => {
+        const db = makeDb();
+        const res = await PasskeyService.register(db, creationOptions(), origin, undefined);
+        expect(res.store!('missing')).toBe(false);
+        expect(PasskeyService.passkeyEntries(db, rpId)).toHaveLength(0);
+    });
+
+    it('searches every live entry by title, username and URL', () => {
+        const db = makeDb();
+        const bank = login(db, 'Bank', 'dave', 'https://bank.test');
+        const mail = login(db, 'Mail', 'bankteller', 'https://mail.test');
+        login(db, 'Forum', 'erin', 'https://forum.test');
+        expect(PasskeyService.searchTargets(db, '  BANK ').map(t => t.uuid)).toEqual([bank.uuid.id, mail.uuid.id]);
+        expect(PasskeyService.searchTargets(db, 'forum.test').map(t => t.title)).toEqual(['Forum']);
+        expect(PasskeyService.searchTargets(db, ' ')).toEqual([]);
     });
 });
 

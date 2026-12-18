@@ -21,7 +21,26 @@ export const PASSKEY_ATTRIBUTES = {
     flagBs: 'KPEX_PASSKEY_FLAG_BS',
 } as const;
 
-export const PASSKEYS_GROUP_NAME = 'KeePassXC-Browser Passkeys';
+export const PASSKEYS_GROUP_NAME = 'Passkeys';
+
+export const NEW_ENTRY_TARGET = 'new';
+
+export interface PasskeyTarget {
+    uuid: string;
+    title: string;
+    username: string;
+    host: string;
+    passkey?: { relyingParty: string; username: string };
+}
+
+export interface PasskeyTargets {
+    suggestions: PasskeyTarget[];
+    selected: string;
+    sameAccount?: string;
+}
+
+const MAX_SUGGESTIONS = 8;
+const MAX_SEARCH_RESULTS = 20;
 
 // KeePassXC's AAGUID, so relying parties see the same authenticator model
 const AAGUID_HEX = 'fdb141b25d84443e8a354698c205a502';
@@ -548,6 +567,43 @@ function* allEntries(group: kdbxweb.KdbxGroup, recycleBinUuid?: string): Generat
     for (const child of group.groups) yield* allEntries(child, recycleBinUuid);
 }
 
+const liveEntries = (kdbxDb: kdbxweb.Kdbx): Generator<kdbxweb.KdbxEntry> =>
+    allEntries(kdbxDb.getDefaultGroup(), kdbxDb.meta.recycleBinEnabled ? kdbxDb.meta.recycleBinUuid?.id : undefined);
+
+const entryHost = (url: string): string => {
+    const text = url.trim();
+    if (!text) return '';
+    for (const candidate of [text, `https://${text}`]) {
+        try {
+            const host = new URL(candidate).hostname.toLowerCase().replace(/^www\./, '');
+            if (host) return host;
+        } catch {
+            continue;
+        }
+    }
+    return '';
+};
+
+const hasPasskey = (entry: kdbxweb.KdbxEntry): boolean =>
+    !!(attr(entry, PASSKEY_ATTRIBUTES.generatedUserId) || attr(entry, PASSKEY_ATTRIBUTES.credentialId))
+    && !!attr(entry, PASSKEY_ATTRIBUTES.privateKeyPem);
+
+const toTarget = (entry: kdbxweb.KdbxEntry): PasskeyTarget => ({
+    uuid: entry.uuid.id,
+    title: attr(entry, 'Title'),
+    username: attr(entry, 'UserName'),
+    host: entryHost(attr(entry, 'URL')),
+    passkey: hasPasskey(entry)
+        ? {
+            relyingParty: attr(entry, PASSKEY_ATTRIBUTES.relyingParty),
+            username: attr(entry, PASSKEY_ATTRIBUTES.username) || attr(entry, 'UserName'),
+        }
+        : undefined,
+});
+
+const byTitle = (a: kdbxweb.KdbxEntry, b: kdbxweb.KdbxEntry): number =>
+    attr(a, 'Title').localeCompare(attr(b, 'Title'), undefined, { sensitivity: 'base' });
+
 export class PasskeyService {
     static isPasskeyFieldKey(key: string): boolean {
         return Object.values(PASSKEY_ATTRIBUTES).includes(key as any);
@@ -590,6 +646,38 @@ export class PasskeyService {
         return result;
     }
 
+    static passkeyTargets(kdbxDb: kdbxweb.Kdbx, rpId: string, username: string, sameAccount?: kdbxweb.KdbxEntry): PasskeyTargets {
+        const wanted = username.trim().toLowerCase();
+        const scored: Array<{ entry: kdbxweb.KdbxEntry; score: number }> = [];
+        for (const entry of liveEntries(kdbxDb)) {
+            if (entry === sameAccount) continue;
+            const host = entryHost(attr(entry, 'URL'));
+            if (!host || (host !== rpId && !host.endsWith('.' + rpId))) continue;
+            const sameUser = !!wanted && attr(entry, 'UserName').trim().toLowerCase() === wanted;
+            scored.push({ entry, score: (sameUser ? 2 : 0) + (hasPasskey(entry) ? 0 : 1) });
+        }
+        scored.sort((a, b) => b.score - a.score || byTitle(a.entry, b.entry));
+        const entries = [...(sameAccount ? [sameAccount] : []), ...scored.map(s => s.entry)].slice(0, MAX_SUGGESTIONS);
+        const best = sameAccount ?? scored.find(s => s.score === 3)?.entry;
+        return {
+            suggestions: entries.map(toTarget),
+            selected: best ? best.uuid.id : NEW_ENTRY_TARGET,
+            sameAccount: sameAccount?.uuid.id,
+        };
+    }
+
+    static searchTargets(kdbxDb: kdbxweb.Kdbx, query: string): PasskeyTarget[] {
+        const needle = query.trim().toLowerCase();
+        if (!needle) return [];
+        const matches: kdbxweb.KdbxEntry[] = [];
+        for (const entry of liveEntries(kdbxDb)) {
+            if (['Title', 'UserName', 'URL'].some(field => attr(entry, field).toLowerCase().includes(needle))) {
+                matches.push(entry);
+            }
+        }
+        return matches.sort(byTitle).slice(0, MAX_SEARCH_RESULTS).map(toTarget);
+    }
+
     // Ed25519 in WebCrypto depends on the runtime; probe once
     private static ed25519Support: boolean | null = null;
     static async supportsEd25519(): Promise<boolean> {
@@ -616,11 +704,7 @@ export class PasskeyService {
         return null;
     }
 
-    // An existing entry for the same account is overwritten in place, with
-    // its previous state pushed to history; otherwise a new entry goes into
-    // the passkeys group, created if missing
-    private static writePasskey(kdbxDb: kdbxweb.Kdbx, passkey: {
-        updatable?: kdbxweb.KdbxEntry;
+    private static writePasskey(kdbxDb: kdbxweb.Kdbx, target: string, passkey: {
         groupName?: string;
         title: string;
         url: string;
@@ -629,10 +713,18 @@ export class PasskeyService {
         privateKeyPem: string;
         rpId: string;
         userHandle: string;
-    }): void {
+    }): boolean {
         let entry: kdbxweb.KdbxEntry;
-        if (passkey.updatable) {
-            entry = passkey.updatable;
+        if (target !== NEW_ENTRY_TARGET) {
+            let found: kdbxweb.KdbxEntry | undefined;
+            for (const candidate of liveEntries(kdbxDb)) {
+                if (candidate.uuid.id === target) {
+                    found = candidate;
+                    break;
+                }
+            }
+            if (!found) return false;
+            entry = found;
             entry.pushHistory();
             // Values rewritten outside any UI model: a save from a model
             // built before this write must not push them back
@@ -653,6 +745,7 @@ export class PasskeyService {
             entry.fields.set('UserName', passkey.username);
             entry.fields.set('URL', passkey.url);
         }
+        entry.fields.delete(PASSKEY_ATTRIBUTES.generatedUserId);
         entry.fields.set(PASSKEY_ATTRIBUTES.username, passkey.username);
         entry.fields.set(PASSKEY_ATTRIBUTES.credentialId, kdbxweb.ProtectedValue.fromString(passkey.credentialIdB64));
         entry.fields.set(PASSKEY_ATTRIBUTES.privateKeyPem, kdbxweb.ProtectedValue.fromString(passkey.privateKeyPem));
@@ -662,6 +755,7 @@ export class PasskeyService {
         entry.fields.set(PASSKEY_ATTRIBUTES.flagBs, NEW_PASSKEY_BACKUP.state ? '1' : '0');
         if (!entry.tags.includes('Passkey')) entry.tags.push('Passkey');
         entry.times.lastModTime = new Date();
+        return true;
     }
 
     static async register(
@@ -670,7 +764,7 @@ export class PasskeyService {
         origin: string,
         groupName: string | undefined,
         opts: { allowLocalhost?: boolean; relatedOrigins?: string[] } = {},
-    ): Promise<{ response: any; store?: () => void; rpId?: string; username?: string; replaces?: { title: string; username: string } }> {
+    ): Promise<{ response: any; store?: (target?: string) => boolean; rpId?: string; username?: string; targets?: PasskeyTargets }> {
         const error = (errorCode: number) => ({ response: { errorCode } });
 
         if (!options || !options.challenge) return error(PASSKEY_ERRORS.EMPTY_PUBLIC_KEY);
@@ -723,15 +817,11 @@ export class PasskeyService {
         const rpName = displayText(options.rp?.name, rpId);
         const userHandle = String(options.user?.id ?? '');
 
-        // Same user handle on the same RP replaces the existing passkey. Named
-        // to the caller so the consent dialog can say so: the old key stops
-        // signing in the moment the new one is stored, which is not what
-        // "create a passkey" suggests
         const updatable = existing.find(e => e.userHandle === userHandle);
-        const replaces = updatable ? { title: updatable.title, username: updatable.username } : undefined;
+        const targets = this.passkeyTargets(kdbxDb, rpId, username, updatable?.entry);
 
-        const store = () => this.writePasskey(kdbxDb, {
-            updatable: updatable?.entry, groupName, title: `${rpName} (Passkey)`, url: origin,
+        const store = (target: string = targets.selected) => this.writePasskey(kdbxDb, target, {
+            groupName, title: `${rpName} (Passkey)`, url: origin,
             username, credentialIdB64, privateKeyPem: generated.privateKeyPem, rpId, userHandle,
         });
 
@@ -739,7 +829,7 @@ export class PasskeyService {
             store,
             rpId,
             username,
-            replaces,
+            targets,
             response: {
                 authenticatorAttachment: options.authenticatorSelection?.authenticatorAttachment || 'platform',
                 id: credentialIdB64,
@@ -813,8 +903,8 @@ export class PasskeyService {
     static async providerRegister(kdbxDb: kdbxweb.Kdbx, request: ProviderRegisterRequest, groupName?: string): Promise<
         | { error: 'excluded' | 'unsupported' | 'failed' }
         | {
-            store: () => void;
-            replaces?: { title: string; username: string };
+            store: (target?: string) => boolean;
+            targets: PasskeyTargets;
             reply: { credentialId: string; attestationObject: string };
         }
     > {
@@ -835,14 +925,15 @@ export class PasskeyService {
             request.rpId, credentialId, generated.cosePublicKey, request.userVerified);
         const userHandle = b64urlEncode(request.userHandle);
         const updatable = existing.find(e => e.userHandle === userHandle);
+        const targets = this.passkeyTargets(kdbxDb, request.rpId, request.userName, updatable?.entry);
 
         return {
-            store: () => this.writePasskey(kdbxDb, {
-                updatable: updatable?.entry, groupName, title: `${request.rpId} (Passkey)`, url: `https://${request.rpId}`,
+            store: (target: string = targets.selected) => this.writePasskey(kdbxDb, target, {
+                groupName, title: `${request.rpId} (Passkey)`, url: `https://${request.rpId}`,
                 username: request.userName, credentialIdB64: b64urlEncode(credentialId),
                 privateKeyPem: generated.privateKeyPem, rpId: request.rpId, userHandle,
             }),
-            replaces: updatable ? { title: updatable.title, username: updatable.username } : undefined,
+            targets,
             reply: {
                 credentialId: base64(credentialId),
                 attestationObject: base64(buildAttestationObject(attestedAuthData)),

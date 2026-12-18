@@ -28,6 +28,7 @@ import { userSettingsService } from './services/UserSettingsService';
 import { BrowserIntegrationService } from './services/BrowserIntegrationService';
 import { BrowserPairingDialog } from './components/BrowserPairingDialog';
 import { PasskeyConsentDialog } from './components/PasskeyConsentDialog';
+import { PasskeyService } from './services/PasskeyService';
 import { SetLoginConsentDialog } from './components/SetLoginConsentDialog';
 import { AccessConsentDialog } from './components/AccessConsentDialog';
 import { HardwareKeyTouchDialog } from './components/HardwareKeyTouchDialog';
@@ -896,11 +897,12 @@ function App() {
 				<PasskeyConsentDialog
 					key={consent.id}
 					request={consent.payload as PasskeyConsentRequest}
-					onSubmit={(credentialId) => consentQueue.settle(consent.id, credentialId)}
+					onSubmit={(answer) => consentQueue.settle(consent.id, answer)}
 					onCancel={() => consentQueue.settle(consent.id, null)}
 					verify={(method, input) => kdbxDbRef.current
 						? verifyUser(kdbxDbRef.current, method, input)
 						: Promise.resolve({ ok: false })}
+					searchEntries={(query) => kdbxDbRef.current ? PasskeyService.searchTargets(kdbxDbRef.current, query) : []}
 				/>
 			)}
 			{consent?.kind === 'set-login' && (

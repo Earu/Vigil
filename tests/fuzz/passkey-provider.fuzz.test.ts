@@ -145,7 +145,9 @@ describe('macOS passkey provider requests under fuzz', () => {
             const again = await PasskeyService.providerRegister(db, request);
             expect('error' in again).toBe(false);
             if ('error' in again) return;
-            expect(again.replaces?.username).toBe(request.userName);
+            expect(again.targets.sameAccount).toBeDefined();
+            expect(again.targets.selected).toBe(again.targets.sameAccount);
+            expect(again.targets.suggestions[0].passkey?.username).toBe(request.userName);
             again.store();
             stored++;
             const loaded = await reload(db);

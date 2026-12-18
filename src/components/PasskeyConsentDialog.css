@@ -65,6 +65,41 @@
     color: var(--text-primary);
 }
 
+.passkey-targets {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+}
+
+.passkey-target-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+
+.passkey-target-text > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.passkey-target-detail {
+    font-size: 0.75rem;
+    color: var(--text-tertiary);
+}
+
+.passkey-target-badge {
+    margin-left: auto;
+    flex-shrink: 0;
+    font-size: 0.7rem;
+    color: var(--text-tertiary);
+}
+
+.passkey-dialog p.passkey-target-empty {
+    font-size: 0.75rem;
+    color: var(--text-tertiary);
+}
+
 .passkey-entry-username {
     color: var(--text-tertiary);
     margin-left: auto;

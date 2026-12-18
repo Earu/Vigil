@@ -16,8 +16,8 @@ own labels and token:
 
 | Action | Fields (binary values base64) | Reply |
 | --- | --- | --- |
-| `passkey-get` | `rpId`, `clientDataHash`, `userVerified`, `allowCredentials` | `credentialId`, `userHandle`, `authenticatorData`, `signature` |
-| `passkey-register` | `rpId`, `clientDataHash`, `userVerified`, `userName`, `userHandle`, `algorithms`, `excludeCredentials` | `credentialId`, `attestationObject` |
+| `passkey-get` | `rpId`, `clientDataHash`, `userVerified`, `verifyUser`, `allowCredentials` | `credentialId`, `userHandle`, `authenticatorData`, `signature` |
+| `passkey-register` | `rpId`, `clientDataHash`, `userVerified`, `verifyUser`, `userName`, `userHandle`, `algorithms`, `excludeCredentials` | `credentialId`, `attestationObject` |
 
 or `{ "error": "cancelled" | "no-match" | "excluded" | "locked" | "malformed" | "unsupported" | "failed" }`.
 
@@ -25,19 +25,21 @@ The browser has already checked the rpId against the page's origin and
 hashed the client data, so Vigil signs over the hash it is given. Fields are
 still parsed as hostile (`parseProviderRequest` in `src/services/PasskeyService.ts`).
 
-`userVerified` is true only when the component verified the user itself
-(Touch ID or the device password on macOS), and Vigil sets the UV flag from
-it. Approving Vigil's consent dialog does not count as verification.
+Neither component verifies the user itself. `verifyUser` is true unless the
+site set `userVerification` to `discouraged`; Vigil's consent dialog then asks
+for the vault's quick unlock when it is set up, otherwise its master password,
+and only then sets the UV flag. Approving the dialog alone does not count as
+verification. `userVerified: true` skips that check and is reserved for a
+component that verified the user on its own.
 
 ## macOS (`macos/`)
 
 An AuthenticationServices credential provider extension ("More from Vigil…"
 in the system sheet). macOS 14 or later.
 
-- `src/CredentialProviderViewController.swift`: the sheet's UI, the sign-in
+- `src/CredentialProviderViewController.swift`: the sheet's UI and the sign-in
   (`prepareCredentialList(for:requestParameters:)`) and registration
-  (`prepareInterface(forPasskeyRegistration:)`) entry points, and user
-  verification, skipped only when the site asks for none.
+  (`prepareInterface(forPasskeyRegistration:)`) entry points.
 - `src/VigilConnection.swift`: the socket client and handshake.
 - `Info.plist`, `CredentialProvider.entitlements`: bundle metadata and the
   sandbox, AutoFill and app group entitlements.
@@ -112,13 +114,6 @@ running as the same user, identified through the bus's pidfd. Any process of
 that user can still impersonate it, for example with `LD_PRELOAD` on the
 service, so the consent dialog is the real gate. credentialsd checks the
 origin against the rpId and Vigil checks it again.
-
-### User verification
-
-credentialsd passes no verification result, so the consent dialog asks for
-the vault's quick unlock when it is set up, otherwise its master password,
-and only then sets the UV flag. A site that sets `userVerification` to
-`discouraged` gets the plain dialog and no UV flag.
 
 ### Abandoned requests
 
