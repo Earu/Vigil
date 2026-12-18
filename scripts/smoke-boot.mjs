@@ -154,7 +154,7 @@ try {
     const expectedNatives = {
         darwin: ['pcsc', 'touchid', 'nodump'],
         win32: ['pcsc', 'tpm', 'pipe'],
-    }[process.platform] ?? ['pcsc', 'tpm', 'nodump'];
+    }[process.platform] ?? ['pcsc', 'tpm', 'nodump', 'dbus'];
     for (const name of expectedNatives) {
         check(`the ${name} addon loaded`, report.natives?.[name] === true, JSON.stringify(report.natives));
     }

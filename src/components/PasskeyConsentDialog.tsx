@@ -1,6 +1,8 @@
 import { useState } from 'react';
-import { PasskeyConsentRequest } from '../services/BrowserIntegrationService';
+import { PasskeyConsentRequest, UserVerificationMethod } from '../services/BrowserIntegrationService';
 import { normalizeOrigin, originMatchesRpId } from '../services/PasskeyService';
+import { QUICK_UNLOCK_NAMES } from '../services/QuickUnlockMethods';
+import type { UserVerificationResult } from '../services/UserVerification';
 import { Modal } from './Modal';
 import './PasskeyConsentDialog.css';
 
@@ -9,11 +11,24 @@ interface PasskeyConsentDialogProps {
     // register: any non-null string approves; get: the chosen credentialId
     onSubmit: (credentialId: string) => void;
     onCancel: () => void;
+    verify?: (method: UserVerificationMethod, input: string) => Promise<UserVerificationResult>;
 }
 
-export const PasskeyConsentDialog = ({ request, onSubmit, onCancel }: PasskeyConsentDialogProps) => {
+const VERIFY_PROMPTS: Record<UserVerificationMethod, string> = {
+    password: 'Enter your master password to continue',
+    pin: 'Enter your PIN to continue',
+    'touch-id': `Confirm with ${QUICK_UNLOCK_NAMES['touch-id']} to continue`,
+    'windows-hello': `Confirm with ${QUICK_UNLOCK_NAMES['windows-hello']} to continue`,
+};
+
+export const PasskeyConsentDialog = ({ request, onSubmit, onCancel, verify }: PasskeyConsentDialogProps) => {
     const entries = request.entries ?? [];
     const [selected, setSelected] = useState(entries[0]?.credentialId ?? '');
+    const [method, setMethod] = useState<UserVerificationMethod | undefined>(request.verification);
+    const [secret, setSecret] = useState('');
+    const [error, setError] = useState('');
+    const [verifying, setVerifying] = useState(false);
+    const needsInput = method === 'password' || method === 'pin';
 
     const isRegister = request.kind === 'register';
     // A registration for an account this database already holds a passkey
@@ -36,6 +51,27 @@ export const PasskeyConsentDialog = ({ request, onSubmit, onCancel }: PasskeyCon
     // DOMAIN_IS_NOT_VALID first) but must not be rendered whole if it ever does
     const shownOrigin = normalizeOrigin(request.origin) ?? request.origin.slice(0, 253);
     const foreignOrigin = originMatchesRpId(request.origin, request.rpId) ? null : shownOrigin;
+
+    const answer = isRegister ? 'approved' : selected;
+    const approve = async () => {
+        if (!isRegister && !selected) return;
+        if (!method) {
+            onSubmit(answer);
+            return;
+        }
+        if (!verify || verifying || (needsInput && !secret)) return;
+        setVerifying(true);
+        setError('');
+        const result = await verify(method, secret).catch((): UserVerificationResult => ({ ok: false }));
+        setSecret('');
+        setVerifying(false);
+        if (result.ok) {
+            onSubmit(answer);
+            return;
+        }
+        if (result.switchTo) setMethod(result.switchTo);
+        setError(result.error || 'Could not confirm it is you');
+    };
 
     return (
         <Modal overlayClassName="pairing-overlay" quietInitialFocus className="pairing-dialog passkey-dialog" labelledBy="passkey-title" onClose={onCancel}>
@@ -83,12 +119,35 @@ export const PasskeyConsentDialog = ({ request, onSubmit, onCancel }: PasskeyCon
                         ))}
                     </div>
                 )}
+                {method && (
+                    <form
+                        className="passkey-verify"
+                        onSubmit={(e) => { e.preventDefault(); void approve(); }}
+                    >
+                        <label htmlFor={needsInput ? 'passkey-verify-input' : undefined}>{VERIFY_PROMPTS[method]}</label>
+                        {needsInput && (
+                            <input
+                                id="passkey-verify-input"
+                                key={method}
+                                type="password"
+                                className="pairing-name-input"
+                                inputMode={method === 'pin' ? 'numeric' : undefined}
+                                autoComplete="off"
+                                autoFocus
+                                value={secret}
+                                disabled={verifying}
+                                onChange={(e) => setSecret(e.target.value)}
+                            />
+                        )}
+                    </form>
+                )}
+                {error && <p className="passkey-verify-error" role="alert">{error}</p>}
                 <div className="pairing-actions">
                     <button className="pairing-cancel-button" onClick={onCancel}>Deny</button>
                     <button
                         className="pairing-allow-button"
-                        disabled={!isRegister && !selected}
-                        onClick={() => onSubmit(isRegister ? 'approved' : selected)}
+                        disabled={(!isRegister && !selected) || verifying || (needsInput && !secret)}
+                        onClick={() => void approve()}
                     >
                         {isRegister ? (replaces ? 'Replace' : 'Create') : 'Sign in'}
                     </button>

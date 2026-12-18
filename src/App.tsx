@@ -39,6 +39,7 @@ import { UpdateDialog } from './components/UpdateDialog';
 import { UpdateStatus } from './types/electron';
 import { PasskeyConsentRequest, SetLoginConsentRequest, AccessConsentRequest, AccessConsentResponse } from './services/BrowserIntegrationService';
 import { consentQueue } from './services/ConsentQueue';
+import { userVerificationMethod, verifyUser } from './services/UserVerification';
 import { resealBiometrics } from './services/MasterPasswordChange';
 import { rememberKeyMaterial } from './services/VaultCredentials';
 import { FaviconService } from './services/FaviconService';
@@ -281,6 +282,7 @@ function App() {
 						window.electron?.focusWindow().catch(() => {});
 						return consentQueue.enqueue<PasskeyConsentRequest, string | null>('passkey', id, request, null);
 					},
+					userVerificationMethod,
 					requestSetLoginConsent: (request) => {
 						window.electron?.focusWindow().catch(() => {});
 						return consentQueue.enqueue<SetLoginConsentRequest, boolean>('set-login', id, request, false);
@@ -896,6 +898,9 @@ function App() {
 					request={consent.payload as PasskeyConsentRequest}
 					onSubmit={(credentialId) => consentQueue.settle(consent.id, credentialId)}
 					onCancel={() => consentQueue.settle(consent.id, null)}
+					verify={(method, input) => kdbxDbRef.current
+						? verifyUser(kdbxDbRef.current, method, input)
+						: Promise.resolve({ ok: false })}
 				/>
 			)}
 			{consent?.kind === 'set-login' && (

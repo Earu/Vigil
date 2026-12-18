@@ -2342,10 +2342,13 @@ export class KeepassDatabaseService {
     }
 
     static async verifyMasterPassword(kdbxDb: kdbxweb.Kdbx, password: string): Promise<boolean> {
-        const expected = kdbxDb.credentials.passwordHash?.getBinary();
-        if (!expected) return password.length === 0;
+        return this.verifyMasterPasswordBytes(kdbxDb, kdbxweb.ByteUtils.stringToBytes(password));
+    }
 
-        const bytes = kdbxweb.ByteUtils.stringToBytes(password);
+    static async verifyMasterPasswordBytes(kdbxDb: kdbxweb.Kdbx, bytes: Uint8Array): Promise<boolean> {
+        const expected = kdbxDb.credentials.passwordHash?.getBinary();
+        if (!expected) return bytes.length === 0;
+
         const hashBuf = await kdbxweb.CryptoEngine.sha256(kdbxweb.ByteUtils.arrayToBuffer(bytes));
         const actual = new Uint8Array(hashBuf);
         if (actual.length !== expected.length) return false;

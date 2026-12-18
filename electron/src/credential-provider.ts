@@ -203,7 +203,7 @@ const ACTIONS: Record<string, string> = {
     'passkey-get': 'provider-passkey-get',
     'passkey-register': 'provider-passkey-register',
 };
-const FIELDS = ['rpId', 'clientDataHash', 'userVerified', 'allowCredentials', 'userName', 'userHandle', 'algorithms', 'excludeCredentials'];
+const FIELDS = ['rpId', 'clientDataHash', 'userVerified', 'verifyUser', 'allowCredentials', 'userName', 'userHandle', 'algorithms', 'excludeCredentials'];
 
 const UNLOCK_TIMEOUT_MS = 120000;
 const READY_TIMEOUT_MS = 10000;

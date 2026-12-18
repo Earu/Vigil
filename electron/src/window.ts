@@ -139,9 +139,18 @@ export function hasUnsavedChanges(win: BrowserWindow): boolean {
     return unsavedChanges.has(win);
 }
 
+const onWayland = (): boolean => process.platform === 'linux' && !!process.env.WAYLAND_DISPLAY;
+
 export function focusWindow(win: BrowserWindow): void {
     if (win.isMinimized()) win.restore();
-    win.show();
+    if (onWayland() && win.isVisible() && !win.isFocused() && !win.isFullScreen()) {
+        const maximized = win.isMaximized();
+        win.hide();
+        win.show();
+        if (maximized) win.maximize();
+    } else {
+        win.show();
+    }
     win.focus();
 }
 

@@ -107,7 +107,15 @@ describe('parseProviderRequest', () => {
     it('accepts a well-formed sign-in and keeps credential ids as base64url', async () => {
         const id = new Uint8Array([0xfb, 0xff, 0x01]);
         const request = await parseGet({ allowCredentials: [b64(id)] });
-        expect(request).toEqual({ kind: 'get', rpId, clientDataHash: hash, userVerified: true, allowCredentials: [b64urlEncode(id)] });
+        expect(request).toEqual({
+            kind: 'get', rpId, clientDataHash: hash, userVerified: true, verifyUser: false, allowCredentials: [b64urlEncode(id)],
+        });
+    });
+
+    it('asks for verification only when the caller did not verify', async () => {
+        expect((await parseGet({ userVerified: false, verifyUser: true }))?.verifyUser).toBe(true);
+        expect((await parseGet({ userVerified: true, verifyUser: true }))?.verifyUser).toBe(false);
+        expect((await parseGet({ userVerified: false, verifyUser: 'yes' }))?.verifyUser).toBe(false);
     });
 
     it('lowercases the rpId', async () => {
@@ -383,6 +391,36 @@ describe('provider requests through BrowserIntegrationService', () => {
         expect(reply).toEqual({ error: 'cancelled' });
         expect(PasskeyService.passkeyEntries(db, rpId)).toHaveLength(0);
         expect(saves()).toBe(0);
+    });
+
+    it('has the dialog verify the user and reports the user verified', async () => {
+        const db = makeDb();
+        await register(db);
+        const { ctx, asked } = context(db, request => request.entries[0].credentialId);
+        const reply = await BrowserIntegrationService.handleRequest('provider-passkey-get',
+            getMessage({ userVerified: false, verifyUser: true }),
+            { ...ctx, userVerificationMethod: async () => 'pin' as const });
+        expect(asked[0].verification).toBe('pin');
+        expect(unb64(reply.authenticatorData)[32] & 0x04).toBe(0x04);
+    });
+
+    it('leaves the user unverified when nothing can verify them', async () => {
+        const db = makeDb();
+        await register(db);
+        const { ctx, asked } = context(db, request => request.entries[0].credentialId);
+        const reply = await BrowserIntegrationService.handleRequest('provider-passkey-get',
+            getMessage({ userVerified: false, verifyUser: true }), ctx);
+        expect(asked[0].verification).toBeUndefined();
+        expect(unb64(reply.authenticatorData)[32] & 0x04).toBe(0);
+    });
+
+    it('marks a verified registration in its attestation', async () => {
+        const db = makeDb();
+        const { ctx } = context(db, () => 'ok');
+        const reply = await BrowserIntegrationService.handleRequest('provider-passkey-register',
+            registerMessage({ userVerified: false, verifyUser: true }),
+            { ...ctx, userVerificationMethod: async () => 'password' as const });
+        expect(parseAttestedAuthData(unb64(reply.attestationObject)).authData[32] & 0x04).toBe(0x04);
     });
 
     it('refuses a malformed message before looking anything up', async () => {

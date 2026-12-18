@@ -1,4 +1,5 @@
 import { app, BrowserWindow } from 'electron';
+import * as dbus from '../native/dbus';
 import * as nodump from '../native/nodump';
 import * as pcsc from '../native/pcsc';
 import * as pipe from '../native/pipe';
@@ -36,7 +37,10 @@ export function runSmokeBoot(win: BrowserWindow): void {
             finish({
                 url: win.webContents.getURL(),
                 rendered,
-                natives: { pcsc: pcsc.isLoaded(), tpm: tpm.isLoaded(), touchid: touchid.isLoaded(), pipe: pipe.isLoaded(), nodump: nodump.isLoaded() },
+                natives: {
+                    pcsc: pcsc.isLoaded(), tpm: tpm.isLoaded(), touchid: touchid.isLoaded(), pipe: pipe.isLoaded(),
+                    nodump: nodump.isLoaded(), dbus: dbus.isLoaded(),
+                },
                 coreLimit: nodump.coreLimit(),
                 bridge: await evaluate('typeof window.electron'),
                 platform: await evaluate('window.electron.getPlatform()'),

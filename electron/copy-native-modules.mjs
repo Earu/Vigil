@@ -169,6 +169,9 @@ if (process.platform === 'win32' || process.platform === 'linux') {
 if (process.platform === 'win32') {
     buildAddon('pipe', { fallback: 'SSH keys will not be sent to the agent' });
 }
+if (process.platform === 'linux') {
+    buildAddon('dbus', { fallback: 'the credentialsd passkey provider will be unavailable' });
+}
 if (process.platform === 'linux' || process.platform === 'darwin') {
     buildAddon('nodump', { fallback: 'a crash may write process memory to disk' });
 }

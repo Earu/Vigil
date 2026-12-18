@@ -417,7 +417,7 @@ jobs:
     - name: Install Linux dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libnss3 libsecret-1-dev libusb-1.0-0-dev libudev-dev libpcsclite-dev libtss2-dev pkgconf xvfb
+        sudo apt-get install -y libnss3 libsecret-1-dev libusb-1.0-0-dev libudev-dev libpcsclite-dev libdbus-1-dev libtss2-dev pkgconf xvfb
 
     # An unpacked directory is enough to inspect and boot; the AppImage
     # wrapping adds minutes and changes nothing these checks look at
@@ -525,7 +525,7 @@ jobs:
     - name: Install Linux dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libnss3 libsecret-1-dev libusb-1.0-0-dev libudev-dev libpcsclite-dev libtss2-dev pkgconf
+        sudo apt-get install -y libnss3 libsecret-1-dev libusb-1.0-0-dev libudev-dev libpcsclite-dev libdbus-1-dev libtss2-dev pkgconf
 
     - name: Package
       run: |

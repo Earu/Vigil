@@ -17,6 +17,22 @@
     color: var(--text-secondary);
 }
 
+.passkey-verify {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+}
+
+.passkey-verify label {
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+}
+
+.passkey-dialog p.passkey-verify-error {
+    font-size: 0.75rem;
+    color: var(--color-error);
+}
+
 .passkey-entry-list {
     display: flex;
     flex-direction: column;

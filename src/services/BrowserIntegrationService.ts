@@ -1,5 +1,6 @@
 import * as kdbxweb from 'kdbxweb';
 import { CustomField, Database } from '../types/database';
+import type { QuickUnlockMethod } from '../types/electron';
 import { KeepassDatabaseService } from './KeepassDatabaseService';
 import { PlaceholderService, uuidBase64ToHex } from './PlaceholderService';
 import { TotpService } from './TotpService';
@@ -41,11 +42,14 @@ const UUID_HEX = /^[0-9a-f]{32}$/i;
 // page loads in between refresh the release
 const RELEASE_TTL_MS = 10 * 60 * 1000;
 
+export type UserVerificationMethod = QuickUnlockMethod | 'password';
+
 export interface PasskeyConsentRequest {
     kind: 'register' | 'get';
     rpId: string;
     origin: string;
     username?: string;
+    verification?: UserVerificationMethod;
     // register: the entry whose passkey this registration overwrites, when
     // the database already holds one for the same account
     replaces?: { title: string; username: string };
@@ -100,6 +104,7 @@ export interface BrowserRequestContext {
     // Shows the passkey consent dialog; resolves with the chosen credentialId
     // ('register' resolves with any non-null value on approval), null on deny
     requestPasskeyConsent?: (request: PasskeyConsentRequest) => Promise<string | null>;
+    userVerificationMethod?: () => Promise<UserVerificationMethod>;
     // Shows the save-login confirmation; resolves true to allow the write.
     // The browser extension does not send association keys with set-login, so
     // this user confirmation is the gate (same as KeePassXC). When absent, the
@@ -693,6 +698,8 @@ export class BrowserIntegrationService {
                 });
                 if (!request) return { error: 'malformed' };
                 const origin = `https://${request.rpId}`;
+                const verification = request.verifyUser ? await ctx.userVerificationMethod?.() : undefined;
+                if (verification) request.userVerified = true;
 
                 if (request.kind === 'get') {
                     const entries = PasskeyService.providerEntries(kdbxDb, request);
@@ -701,6 +708,7 @@ export class BrowserIntegrationService {
                         kind: 'get',
                         rpId: request.rpId,
                         origin,
+                        verification,
                         entries: entries.map(e => ({ title: e.title, username: e.username, credentialId: e.credentialId })),
                     });
                     if (this.lockedMeanwhile(ctx)) return { error: 'cancelled' };
@@ -717,6 +725,7 @@ export class BrowserIntegrationService {
                     origin,
                     username: request.userName,
                     replaces: result.replaces,
+                    verification,
                 });
                 if (this.lockedMeanwhile(ctx) || !consent || ctx.isCancelled?.()) return { error: 'cancelled' };
                 result.store();

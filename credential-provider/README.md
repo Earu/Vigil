@@ -83,3 +83,55 @@ macOS's reason for refusing a credential shows in
 `/usr/bin/log show --predicate 'eventMessage CONTAINS "failed validation"'`,
 and the extension's own failures in
 `/usr/bin/log show --predicate 'subsystem == "earu.vigil.app.credential-provider"'`.
+
+## Linux (credentialsd)
+
+A provider for [credentialsd](https://github.com/linux-credentials/credentialsd),
+the proposed Linux credential portal. Experimental: its provider interface
+exists only on the unreleased `3p-credman-2` branch and may change. Turned on
+in Settings › Passkeys and stored in `credential-provider.json` in the config
+folder; turning it off removes the discovery files.
+
+- `electron/native/dbus/`: libdbus addon that owns
+  `earu.vigil.app.CredentialProvider` on the session bus and serves
+  `xyz.iinuwa.credentialsd.CredentialManager1` at `/xyz/iinuwa/credentialsd`.
+- `electron/src/credentialsd-provider.ts`: maps credentialsd's WebAuthn JSON
+  onto the protocol above and writes the discovery files.
+
+### Discovery and activation
+
+Vigil writes `$XDG_DATA_HOME/applications/earu.vigil.app.CredentialProvider.desktop`
+(hidden, `DBusActivatable=true`, `Implements=` the interface) and the matching
+file in `$XDG_DATA_HOME/dbus-1/services/`. credentialsd lists Vigil from the
+first, and the bus starts Vigil from the second when it is not running.
+
+### Caller check
+
+Vigil answers only `/usr/bin/credentialsd` (or `/usr/local/bin`, `/usr/libexec`)
+running as the same user, identified through the bus's pidfd. Any process of
+that user can still impersonate it, for example with `LD_PRELOAD` on the
+service, so the consent dialog is the real gate. credentialsd checks the
+origin against the rpId and Vigil checks it again.
+
+### User verification
+
+credentialsd passes no verification result, so the consent dialog asks for
+the vault's quick unlock when it is set up, otherwise its master password,
+and only then sets the UV flag. A site that sets `userVerification` to
+`discouraged` gets the plain dialog and no UV flag.
+
+### Abandoned requests
+
+credentialsd never tells a provider that a request ended. Vigil drops its
+dialog at the site's `timeout` (2 minutes when unset, 10 at most), and when
+`xyz.iinuwa.credentialsd.UiControl` broadcasts
+`org.freedesktop.impl.portal.Session.Closed`, which it does when the user
+closes its window. credentialsd runs one request at a time, so that signal
+cancels whatever is in flight. The timeout starts when Vigil gets the call,
+after the user picked it, so it runs a little past the site's own.
+
+### Testing
+
+Needs credentialsd from `3p-credman-2`, its patched xdg-desktop-portal and its
+Firefox helper. On KDE the helper registers with an app ID the portal refuses
+unless `~/.local/share/applications/org.mozilla.firefox.desktop` exists.

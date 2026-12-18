@@ -833,7 +833,7 @@ process.stdin.on('end', () => process.exit(0));
 // proxy launch. Setting the variable already takes local code execution, so
 // this closes an odd shape rather than a way in. Inside single quotes sh
 // expands nothing at all; a literal quote is the usual '\'' dance
-const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+export const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
 export function wrapperScript(executable: string, appEntry?: string): string {
     const appArgument = appEntry ? ` ${shellQuote(appEntry)}` : '';

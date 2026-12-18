@@ -102,6 +102,7 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
     const [activeTab, setActiveTab] = useState<'general' | 'database' | 'security'>('general');
     const [browserIntegration, setBrowserIntegration] = useState<{ supported: boolean; enabled: boolean; running: boolean } | null>(null);
     const [browserAssociations, setBrowserAssociations] = useState<Array<{ name: string; key: string }>>([]);
+    const [credentialProvider, setCredentialProvider] = useState<{ supported: boolean; installed: boolean; enabled: boolean; running: boolean } | null>(null);
     const [contentProtection, setContentProtection] = useState<{ supported: boolean; enabled: boolean } | null>(null);
     const [desktop, setDesktop] = useState<{ tray: boolean; openAtLogin: boolean | null } | null>(null);
     const [isMac, setIsMac] = useState(false);
@@ -167,6 +168,7 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
         window.electron.getBrowserIntegrationStatus()
             .then(status => setBrowserIntegration({ supported: status.supported, enabled: status.enabled, running: status.running }))
             .catch(() => {});
+        window.electron.getCredentialProviderStatus?.().then(setCredentialProvider).catch(() => {});
         window.electron.getContentProtection().then(setContentProtection).catch(() => {});
         window.electron.getDesktopIntegration?.().then(setDesktop).catch(() => {});
         window.electron.getFaviconFetching?.().then(setFetchFavicons).catch(() => {});
@@ -297,6 +299,19 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
         if (!result.success) {
             (window as any).showToast?.({
                 message: result.error || 'Failed to change screen capture protection',
+                type: 'error',
+                duration: 5000
+            });
+        }
+    };
+
+    const handleCredentialProviderToggle = async (enabled: boolean) => {
+        if (!window.electron || !credentialProvider?.supported) return;
+        const result = await window.electron.setCredentialProviderEnabled(enabled);
+        setCredentialProvider({ ...credentialProvider, enabled: enabled && result.success, running: result.running });
+        if (!result.success) {
+            (window as any).showToast?.({
+                message: 'Could not let other apps use your passkeys. Details are in the log',
                 type: 'error',
                 duration: 5000
             });
@@ -1162,6 +1177,29 @@ export function Settings({ isOpen, onClose, kdbxDb, autoLockEnabled, setAutoLock
                                                 ))}
                                             </div>
                                         )}
+                                    </div>
+                                </section>
+                            )}
+
+                            {credentialProvider?.supported && (
+                                <section className="setting-group">
+                                    <h3>Passkeys</h3>
+                                    <div className="setting-card">
+                                        <SettingRow
+                                            label={<>Let other apps use your passkeys<span className="experimental-chip">Experimental</span></>}
+                                            htmlFor="credential-provider-enabled"
+                                            help={<>
+                                                Apps that use credentialsd, such as Firefox with its credentialsd add-on, can
+                                                create and use passkeys stored in your vaults. Each request asks for your approval
+                                                {credentialProvider.installed ? '' : '. credentialsd was not found on this computer'}
+                                            </>}
+                                        >
+                                            <Toggle
+                                                id="credential-provider-enabled"
+                                                checked={credentialProvider.enabled}
+                                                onChange={handleCredentialProviderToggle}
+                                            />
+                                        </SettingRow>
                                     </div>
                                 </section>
                             )}

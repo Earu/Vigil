@@ -416,6 +416,7 @@ export interface ProviderGetRequest {
     clientDataHash: Uint8Array;
     // Whether the extension ran Touch ID or the device password
     userVerified: boolean;
+    verifyUser: boolean;
     // base64url, as credential ids are stored
     allowCredentials: string[];
 }
@@ -425,6 +426,7 @@ export interface ProviderRegisterRequest {
     rpId: string;
     clientDataHash: Uint8Array;
     userVerified: boolean;
+    verifyUser: boolean;
     userName: string;
     userHandle: Uint8Array;
     algorithms: number[];
@@ -480,10 +482,11 @@ export async function parseProviderRequest(
     const clientDataHash = decodeBase64(message.clientDataHash, 32);
     if (!rpId || !clientDataHash || clientDataHash.length !== 32) return null;
     const userVerified = message.userVerified === true;
+    const verifyUser = !userVerified && message.verifyUser === true;
 
     if (action === 'provider-passkey-get') {
         const allowCredentials = credentialIds(message.allowCredentials);
-        return allowCredentials ? { kind: 'get', rpId, clientDataHash, userVerified, allowCredentials } : null;
+        return allowCredentials ? { kind: 'get', rpId, clientDataHash, userVerified, verifyUser, allowCredentials } : null;
     }
     if (action === 'provider-passkey-register') {
         const userHandle = decodeBase64(message.userHandle, 64);
@@ -494,7 +497,7 @@ export async function parseProviderRequest(
             return null;
         }
         return {
-            kind: 'register', rpId, clientDataHash, userVerified, userHandle, algorithms, excludeCredentials,
+            kind: 'register', rpId, clientDataHash, userVerified, verifyUser, userHandle, algorithms, excludeCredentials,
             userName: displayText(message.userName),
         };
     }
