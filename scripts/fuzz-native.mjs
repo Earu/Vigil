@@ -56,6 +56,13 @@ const TARGETS = [
         source: 'electron/native/tpm/fuzz/tpm_fuzz.cc',
         corpus: 'electron/native/tpm/fuzz/corpus',
     },
+    {
+        name: 'dbus',
+        source: 'electron/native/dbus/fuzz/dbus_fuzz.cc',
+        corpus: 'electron/native/dbus/fuzz/corpus',
+        platforms: ['linux'],
+        pkgConfig: 'dbus-1',
+    },
 ];
 
 const args = process.argv.slice(2);
@@ -68,9 +75,10 @@ const outDir = path.resolve(flag('out', path.join(root, 'native-fuzz-out')));
 const only = flag('target', null);
 const ifAvailable = args.includes('--if-available');
 
-const targets = only ? TARGETS.filter(t => t.name === only) : TARGETS;
+const available = TARGETS.filter(t => !t.platforms || t.platforms.includes(process.platform));
+const targets = only ? available.filter(t => t.name === only) : available;
 if (targets.length === 0) {
-    console.error(`no such target ${only}; known: ${TARGETS.map(t => t.name).join(', ')}`);
+    console.error(`no such target ${only} on ${process.platform}; known: ${available.map(t => t.name).join(', ')}`);
     process.exit(2);
 }
 
@@ -252,6 +260,9 @@ function run(target) {
     fs.mkdirSync(findings, { recursive: true });
 
     console.log(`\n== ${target.name}: building ${target.source} with ${compiler} (${mode})`);
+    const pkg = (flag) => target.pkgConfig
+        ? execFileSync('pkg-config', [flag, target.pkgConfig], { encoding: 'utf8', timeout: PROBE_MS }).trim().split(/\s+/).filter(Boolean)
+        : [];
     execFileSync(compiler, [
         '-std=c++17',
         '-g',
@@ -265,9 +276,11 @@ function run(target) {
         '-fno-omit-frame-pointer',
         ...platformFlags,
         ...(process.platform === 'darwin' ? target.darwin ?? [] : []),
+        ...pkg('--cflags'),
         '-o', binary,
         source,
         ...(mode === 'replay' ? [replayDriver()] : []),
+        ...pkg('--libs'),
     ], { stdio: 'inherit', timeout: BUILD_MS, env: childEnv });
 
     // The corpus is read-only input: findings go under outDir, and nothing a

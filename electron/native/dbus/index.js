@@ -25,9 +25,9 @@ function isLoaded() {
     return native !== null;
 }
 
-function start(name, objectPath, iface, onEvent, watch) {
+function start(name, objectPath, iface, trustedCallers, onEvent, watch) {
     if (!native) return { error: 'unavailable' };
-    return native.start(name, objectPath, iface, onEvent, watch);
+    return native.start(name, objectPath, iface, trustedCallers, onEvent, watch);
 }
 
 function reply(id, fields) {

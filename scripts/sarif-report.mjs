@@ -122,6 +122,7 @@ function fromSmoke(file) {
 // run: libFuzzer stops at the first one, and the input that produced it is
 // the whole reproduction
 function fromNative(file) {
+    const target = path.basename(file, '.log');
     const text = stripAnsi(fs.readFileSync(file, 'utf8'));
     const failure = text.match(/^.*ERROR: (\w+): ([^\n]+)$/m);
     if (!failure) return;
@@ -140,7 +141,7 @@ function fromNative(file) {
         .find(([source]) => !path.relative(root, source).startsWith('..'));
     const [source, line] = summary && !path.relative(root, summary[1]).startsWith('..')
         ? [summary[1], Number(summary[2])]
-        : frame ?? [path.join(root, 'electron/native/pcsc/fuzz/pcsc_fuzz.cc'), 1];
+        : frame ?? [path.join(root, `electron/native/${target}/fuzz/${target}_fuzz.cc`), 1];
 
     const reproducer = text.match(/Test unit written to (\S+)/);
     const detail = text.split('\n')
@@ -151,9 +152,9 @@ function fromNative(file) {
         ruleId: `native-${slug(kind.split(' ')[0])}`,
         title: `${tool}: ${kind}`,
         message: [
-            `The PC/SC addon's fuzz target hit a ${tool} report: ${kind}.`,
+            `The ${target} addon's fuzz target hit a ${tool} report: ${kind}.`,
             detail,
-            reproducer ? `Reproducer: ${path.basename(reproducer[1])}, uploaded with the run. Replay with native-fuzz-out/pcsc_fuzz <file>.` : '',
+            reproducer ? `Reproducer: ${path.basename(reproducer[1])}, uploaded with the run. Replay with native-fuzz-out/${target}_fuzz <file>.` : '',
         ].filter(Boolean).join('\n\n'),
         file: source,
         line,

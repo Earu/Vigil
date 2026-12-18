@@ -13,21 +13,26 @@
 #include <mutex>
 #include <poll.h>
 #include <string>
+#include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
+#include "dbus_parse.h"
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+
 namespace {
 
-constexpr size_t kMaxRequestJson = 1024 * 1024;
-constexpr size_t kMaxClientDataHash = 64;
 constexpr size_t kMaxPending = 16;
+constexpr int kMaxRefusedNotices = 4;
 constexpr int kCredentialsTimeoutMs = 2000;
 
 const char* const kCreateMethod = "CreatePublicKeyCredential";
 const char* const kGetMethod = "GetPublicKeyCredential";
-const char* const kCallSignature = "saysa{sv}";
 const char* const kInvalidArgs = "org.freedesktop.DBus.Error.InvalidArgs";
 const char* const kUnknownMethod = "org.freedesktop.DBus.Error.UnknownMethod";
 const char* const kLimitsExceeded = "org.freedesktop.DBus.Error.LimitsExceeded";
@@ -56,6 +61,7 @@ struct Server {
     std::string path;
     std::string iface;
     Watch watch;
+    std::vector<std::string> trusted;
     int wake[2] = {-1, -1};
     std::thread thread;
     std::atomic<bool> running{false};
@@ -67,6 +73,7 @@ struct Server {
 
 Server* g_server = nullptr;
 std::atomic<uint32_t> g_nextId{1};
+std::atomic<int> g_refusedQueued{0};
 
 bool StillPending(uint32_t id) {
     if (!g_server) return false;
@@ -118,53 +125,33 @@ void SendIntrospection(Server* s, DBusMessage* call) {
 }
 
 bool ParseCall(DBusMessage* msg, Call* call) {
-    if (!dbus_message_has_signature(msg, kCallSignature)) return false;
-    DBusMessageIter iter;
-    if (!dbus_message_iter_init(msg, &iter)) return false;
-
-    const char* json = nullptr;
-    dbus_message_iter_get_basic(&iter, &json);
-    if (!json || strlen(json) > kMaxRequestJson) return false;
-    call->requestJson = json;
-
-    if (!dbus_message_iter_next(&iter)) return false;
-    DBusMessageIter bytes;
-    dbus_message_iter_recurse(&iter, &bytes);
-    const uint8_t* hash = nullptr;
-    int length = 0;
-    if (dbus_message_iter_get_arg_type(&bytes) == DBUS_TYPE_BYTE) {
-        dbus_message_iter_get_fixed_array(&bytes, &hash, &length);
-    }
-    if (length < 0 || static_cast<size_t>(length) > kMaxClientDataHash) return false;
-    call->clientDataHash.assign(hash, hash + length);
-
-    if (!dbus_message_iter_next(&iter)) return false;
-    const char* origin = nullptr;
-    dbus_message_iter_get_basic(&iter, &origin);
-    if (!origin || strlen(origin) > 4096) return false;
-    call->origin = origin;
+    vigil_dbus::CallArgs args;
+    if (!vigil_dbus::ParseCall(msg, &args)) return false;
+    call->requestJson = std::move(args.requestJson);
+    call->clientDataHash = std::move(args.clientDataHash);
+    call->origin = std::move(args.origin);
     return true;
 }
 
 bool ReadPidFromPidfd(int pidfd, pid_t* pid) {
     char path[64];
     snprintf(path, sizeof path, "/proc/self/fdinfo/%d", pidfd);
-    FILE* file = fopen(path, "re");
-    if (!file) return false;
-    char line[256];
-    bool found = false;
-    while (fgets(line, sizeof line, file)) {
-        long value = 0;
-        if (sscanf(line, "Pid: %ld", &value) == 1) {
-            if (value > 0 && value <= INT_MAX) {
-                *pid = static_cast<pid_t>(value);
-                found = true;
-            }
-            break;
-        }
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char text[4096];
+    size_t size = 0;
+    while (size < sizeof text) {
+        const ssize_t got = read(fd, text + size, sizeof text - size);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        size += static_cast<size_t>(got);
     }
-    fclose(file);
-    return found;
+    close(fd);
+    return vigil_dbus::ParseFdinfoPid(text, size, pid);
+}
+
+int OpenPidfd(pid_t pid) {
+    return static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
 }
 
 bool PidfdAlive(int pidfd) {
@@ -181,13 +168,13 @@ std::string ExecutableOf(pid_t pid) {
     return std::string(target, static_cast<size_t>(length));
 }
 
-void IdentifySender(Server* s, const char* sender, Call* call) {
+bool QueryCredentials(Server* s, const char* sender, vigil_dbus::PeerCredentials* creds) {
     DBusMessage* query = dbus_message_new_method_call(
         DBUS_SERVICE_DBUS, DBUS_PATH_DBUS, DBUS_INTERFACE_DBUS, "GetConnectionCredentials");
-    if (!query) return;
+    if (!query) return false;
     if (!dbus_message_append_args(query, DBUS_TYPE_STRING, &sender, DBUS_TYPE_INVALID)) {
         dbus_message_unref(query);
-        return;
+        return false;
     }
     DBusError error;
     dbus_error_init(&error);
@@ -195,61 +182,54 @@ void IdentifySender(Server* s, const char* sender, Call* call) {
     dbus_message_unref(query);
     if (!reply) {
         dbus_error_free(&error);
+        return false;
+    }
+    const bool parsed = vigil_dbus::ParseCredentials(reply, creds);
+    dbus_message_unref(reply);
+    return parsed;
+}
+
+void IdentifySender(Server* s, const char* sender, Call* call) {
+    vigil_dbus::PeerCredentials first;
+    if (!QueryCredentials(s, sender, &first)) {
+        if (first.pidfd >= 0) close(first.pidfd);
+        return;
+    }
+    call->uid = first.uid;
+
+    if (first.pidfd >= 0) {
+        pid_t fromFd = 0;
+        if (ReadPidFromPidfd(first.pidfd, &fromFd)) {
+            std::string exe = ExecutableOf(fromFd);
+            if (PidfdAlive(first.pidfd)) call->exe = exe;
+        }
+        close(first.pidfd);
         return;
     }
 
-    int64_t uid = -1;
-    int64_t pid = -1;
-    int pidfd = -1;
-    DBusMessageIter iter;
-    if (dbus_message_has_signature(reply, "a{sv}") && dbus_message_iter_init(reply, &iter)) {
-        DBusMessageIter entries;
-        dbus_message_iter_recurse(&iter, &entries);
-        while (dbus_message_iter_get_arg_type(&entries) == DBUS_TYPE_DICT_ENTRY) {
-            DBusMessageIter entry;
-            dbus_message_iter_recurse(&entries, &entry);
-            const char* key = nullptr;
-            dbus_message_iter_get_basic(&entry, &key);
-            dbus_message_iter_next(&entry);
-            DBusMessageIter value;
-            dbus_message_iter_recurse(&entry, &value);
-            const int type = dbus_message_iter_get_arg_type(&value);
-            if (key && strcmp(key, "UnixUserID") == 0 && type == DBUS_TYPE_UINT32) {
-                dbus_uint32_t number = 0;
-                dbus_message_iter_get_basic(&value, &number);
-                uid = number;
-            } else if (key && strcmp(key, "ProcessID") == 0 && type == DBUS_TYPE_UINT32) {
-                dbus_uint32_t number = 0;
-                dbus_message_iter_get_basic(&value, &number);
-                pid = number;
-            } else if (key && strcmp(key, "ProcessFD") == 0 && type == DBUS_TYPE_UNIX_FD && pidfd < 0) {
-                dbus_message_iter_get_basic(&value, &pidfd);
-            }
-            dbus_message_iter_next(&entries);
-        }
-    }
-    dbus_message_unref(reply);
-
-    call->uid = uid;
-    if (pidfd >= 0) {
-        pid_t fromFd = 0;
-        if (ReadPidFromPidfd(pidfd, &fromFd)) {
-            std::string exe = ExecutableOf(fromFd);
-            if (PidfdAlive(pidfd)) call->exe = exe;
-        }
-        close(pidfd);
-    } else if (pid > 0 && pid <= INT_MAX) {
-        call->exe = ExecutableOf(static_cast<pid_t>(pid));
-    }
+    if (first.pid <= 0 || first.pid > INT_MAX) return;
+    const pid_t pid = static_cast<pid_t>(first.pid);
+    const int pidfd = OpenPidfd(pid);
+    if (pidfd < 0) return;
+    std::string exe = ExecutableOf(pid);
+    vigil_dbus::PeerCredentials again;
+    const bool unchanged = QueryCredentials(s, sender, &again) && again.pid == first.pid && again.uid == first.uid;
+    if (again.pidfd >= 0) close(again.pidfd);
+    if (unchanged && PidfdAlive(pidfd)) call->exe = exe;
+    close(pidfd);
 }
 
 void Deliver(Napi::Env env, Napi::Function callback, Call* call) {
-    const bool current = call->method == "signal" ? g_server != nullptr : StillPending(call->id);
+    const bool event = call->method == "signal" || call->method == "refused";
+    if (call->method == "refused") g_refusedQueued--;
+    const bool current = event ? g_server != nullptr : StillPending(call->id);
     if (env != nullptr && callback != nullptr && current) {
         Napi::Object object = Napi::Object::New(env);
         object.Set("method", Napi::String::New(env, call->method));
         if (call->method == "signal") {
             object.Set("path", Napi::String::New(env, call->path));
+        } else if (call->method == "refused") {
+            object.Set("exe", Napi::String::New(env, call->exe));
         } else {
             object.Set("id", Napi::Number::New(env, call->id));
             object.Set("requestJson", Napi::String::New(env, call->requestJson));
@@ -332,6 +312,19 @@ void HandleMessage(Server* s, DBusMessage* msg) {
         SendError(s->conn, msg, kInvalidArgs, "Malformed request");
         return;
     }
+    IdentifySender(s, sender, call);
+    if (!vigil_dbus::TrustedCaller(call->uid, call->exe, static_cast<int64_t>(getuid()), s->trusted)) {
+        SendError(s->conn, msg, DBUS_ERROR_ACCESS_DENIED, "Caller not trusted");
+        call->method = "refused";
+        if (g_refusedQueued.fetch_add(1) >= kMaxRefusedNotices) {
+            g_refusedQueued--;
+            delete call;
+        } else if (s->tsfn.NonBlockingCall(call, Deliver) != napi_ok) {
+            g_refusedQueued--;
+            delete call;
+        }
+        return;
+    }
     {
         std::lock_guard<std::mutex> lock(s->mutex);
         if (s->pending.size() >= kMaxPending) {
@@ -339,10 +332,6 @@ void HandleMessage(Server* s, DBusMessage* msg) {
             SendError(s->conn, msg, kLimitsExceeded, "Too many requests");
             return;
         }
-    }
-    IdentifySender(s, sender, call);
-    {
-        std::lock_guard<std::mutex> lock(s->mutex);
         call->id = g_nextId++;
         if (call->id == 0) call->id = g_nextId++;
         dbus_message_ref(msg);
@@ -534,15 +523,26 @@ bool AddWatch(Server* s, Watch watch) {
 Napi::Value Start(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (g_server) return Fail(env, "already started");
-    if (info.Length() < 4 || !info[0].IsString() || !info[1].IsString() || !info[2].IsString() || !info[3].IsFunction()) {
+    if (info.Length() < 5 || !info[0].IsString() || !info[1].IsString() || !info[2].IsString() || !info[3].IsArray() ||
+        !info[4].IsFunction()) {
         return Fail(env, "bad arguments");
     }
     const std::string name = info[0].As<Napi::String>().Utf8Value();
     const std::string path = info[1].As<Napi::String>().Utf8Value();
     const std::string iface = info[2].As<Napi::String>().Utf8Value();
+    std::vector<std::string> trusted;
+    Napi::Array callers = info[3].As<Napi::Array>();
+    for (uint32_t i = 0; i < callers.Length(); i++) {
+        Napi::Value caller = callers.Get(i);
+        if (!caller.IsString()) return Fail(env, "invalid trusted caller");
+        std::string exe = caller.As<Napi::String>().Utf8Value();
+        if (exe.empty() || exe[0] != '/') return Fail(env, "invalid trusted caller");
+        trusted.push_back(std::move(exe));
+    }
+    if (trusted.empty()) return Fail(env, "no trusted callers");
     Watch watch;
-    const bool wantsWatch = info.Length() > 4 && !info[4].IsUndefined();
-    if (wantsWatch && !ReadWatch(info[4], &watch)) return Fail(env, "invalid watch");
+    const bool wantsWatch = info.Length() > 5 && !info[5].IsUndefined();
+    if (wantsWatch && !ReadWatch(info[5], &watch)) return Fail(env, "invalid watch");
     DBusError error;
     dbus_error_init(&error);
     if (!dbus_validate_bus_name(name.c_str(), &error) || !dbus_validate_path(path.c_str(), &error) ||
@@ -555,6 +555,7 @@ Napi::Value Start(const Napi::CallbackInfo& info) {
     auto* s = new Server();
     s->path = path;
     s->iface = iface;
+    s->trusted = std::move(trusted);
     s->conn = dbus_bus_get_private(DBUS_BUS_SESSION, &error);
     if (!s->conn) {
         std::string message = error.message ? error.message : "no session bus";
@@ -587,7 +588,7 @@ Napi::Value Start(const Napi::CallbackInfo& info) {
         return Fail(env, "pipe failed");
     }
     const bool watching = wantsWatch && AddWatch(s, watch);
-    s->tsfn = Napi::ThreadSafeFunction::New(env, info[3].As<Napi::Function>(), "vigil_dbus", 0, 1);
+    s->tsfn = Napi::ThreadSafeFunction::New(env, info[4].As<Napi::Function>(), "vigil_dbus", 0, 1);
     s->tsfn.Unref(env);
     s->running.store(true);
     s->thread = std::thread(Loop, s);

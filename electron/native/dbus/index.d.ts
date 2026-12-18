@@ -13,7 +13,12 @@ export interface BusSignal {
     path: string;
 }
 
-export type BusEvent = BusCall | BusSignal;
+export interface BusRefusal {
+    method: 'refused';
+    exe: string;
+}
+
+export type BusEvent = BusCall | BusSignal | BusRefusal;
 
 export interface SignalWatch {
     sender: string;
@@ -29,6 +34,7 @@ export function start(
     name: string,
     objectPath: string,
     iface: string,
+    trustedCallers: string[],
     onEvent: (event: BusEvent) => void,
     watch?: SignalWatch,
 ): { ok: true; watching: boolean } | { error: string; nameTaken?: boolean };

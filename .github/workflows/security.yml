@@ -171,7 +171,14 @@ jobs:
       run: ls "$(brew --prefix)/opt" | grep -q '^llvm' || brew install llvm
 
     # The targets include nothing but the addons' own headers, so neither
-    # pcsclite nor node-gyp is needed here
+    # pcsclite nor node-gyp is needed here. The D-Bus target parses real
+    # libdbus messages and links it
+    - name: Install libdbus
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libdbus-1-dev pkgconf
+
     - name: Fuzz the native addons
       id: native
       run: |
@@ -181,7 +188,7 @@ jobs:
 
     - name: Convert findings to SARIF
       if: always()
-      run: node scripts/sarif-report.mjs native native-fuzz-out/pcsc.log native-fuzz-out/touchid.log native-fuzz-out/tpm.log --out native-fuzz.sarif
+      run: node scripts/sarif-report.mjs native native-fuzz-out/pcsc.log native-fuzz-out/touchid.log native-fuzz-out/tpm.log native-fuzz-out/dbus.log --out native-fuzz.sarif
 
     # A category per runner: an upload replaces the previous one under the
     # same name, so one shared category would resolve the other leg's alerts

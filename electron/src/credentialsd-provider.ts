@@ -272,6 +272,7 @@ function abortInflight(): void {
 
 function onBusEvent(event: BusEvent): void {
     if (event.method === 'signal') abortInflight();
+    else if (event.method === 'refused') console.warn(`Credential provider refused a call from ${describeCaller(event.exe)}`);
     else void serve(event);
 }
 
@@ -318,7 +319,7 @@ function startProvider(): { success: boolean; error?: string } {
         removeProviderFiles();
         return { success: false, error: `files: ${error instanceof Error ? error.message : String(error)}` };
     }
-    const result = bus.start(PROVIDER_BUS_NAME, PROVIDER_OBJECT_PATH, PROVIDER_INTERFACE, onBusEvent, UI_CLOSED_WATCH);
+    const result = bus.start(PROVIDER_BUS_NAME, PROVIDER_OBJECT_PATH, PROVIDER_INTERFACE, TRUSTED_CALLERS, onBusEvent, UI_CLOSED_WATCH);
     if ('error' in result) {
         if (!result.nameTaken) removeProviderFiles();
         return { success: false, error: `bus: ${result.error}` };
