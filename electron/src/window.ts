@@ -10,6 +10,7 @@ import { watchVault, unwatchWindow, WatchDeps } from './vault-watcher';
 import { forgetNominations, nominateConflictCopy, probeVaultFolder, resolveVaultFile } from './conflict-copies';
 import { grantPath } from './path-authority';
 import { releaseWindow } from './ssh-agent';
+import { forgetInboxSessions } from './temp-inbox';
 import { cancelQuit, isQuitting } from './close-behaviour';
 
 let pendingFileOpen: { data: Buffer, path: string } | null = null;
@@ -343,6 +344,7 @@ export function createWindow(startupFile?: string) {
 
     win.on('closed', () => {
         unregisterWindow(win);
+        forgetInboxSessions();
     });
 
     // A renderer that crashes never reports vault-closed, and the window
@@ -351,6 +353,7 @@ export function createWindow(startupFile?: string) {
     win.webContents.on('render-process-gone', () => {
         unregisterWindow(win);
         releaseWindow(win.id).catch(() => {});
+        forgetInboxSessions();
     });
 
     win.on('maximize', () => {

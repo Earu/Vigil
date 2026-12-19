@@ -39,7 +39,7 @@ import {
 } from './biometrics';
 import { checkEmailBreaches, setHibpApiKey, hasHibpApiKey } from './hibp';
 import { fetchFavicon, isFaviconFetchingEnabled, setFaviconFetchingEnabled } from './favicon';
-import { createInbox, listMessages, readMessage, deleteInbox, watchInbox, unwatchInbox, isCredentials, isMessageId } from './temp-inbox';
+import { createInbox, listMessages, readMessage, deleteInbox, watchInbox, unwatchInbox, forgetInboxSessions, isCredentials, isMessageId } from './temp-inbox';
 import { isSupported as isContentProtectionSupported, isContentProtectionEnabled, setContentProtectionEnabled } from './content-protection';
 import { isTrayEnabled, setTrayEnabled } from './tray';
 import { getOpenAtLogin, isLoginItemSupported, setOpenAtLogin } from './login-item';
@@ -377,6 +377,8 @@ export function setupIpcHandlers(): void {
         unregisterWindow(senderWindow);
         // The vault's SSH keys leave the agent with it
         releaseWindow(senderWindow.id).catch(() => {});
+        unwatchInbox(event.sender);
+        forgetInboxSessions();
     });
 
     // The renderer asks once its lock is done and no save is running. A

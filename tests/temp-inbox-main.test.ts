@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { EventEmitter } from 'events';
 
 type Call = { url: string; init: RequestInit };
 let calls: Call[];
@@ -13,7 +14,7 @@ vi.mock('electron', () => ({
     },
 }));
 
-const { createInbox, listMessages, readMessage, deleteInbox, htmlToText, isCredentials, isMessageId } =
+const { createInbox, listMessages, readMessage, deleteInbox, htmlToText, isCredentials, isMessageId, watchInbox, unwatchInbox, forgetInboxSessions } =
     await import('../electron/src/temp-inbox');
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -154,6 +155,170 @@ describe('htmlToText', () => {
 
     it('turns block ends and breaks into new lines and decodes entities', () => {
         expect(htmlToText('<div>one</div><div>two<br>three &lt;4&gt; &#233;</div>')).toBe('one\ntwo\nthree <4> é');
+    });
+
+    it('decodes the named entities mail templates use', () => {
+        expect(htmlToText('It&rsquo;s &ldquo;done&rdquo; &mdash; 5&euro; &copy; &hellip;')).toBe('It\u2019s \u201cdone\u201d \u2014 5\u20ac \u00a9 \u2026');
+        expect(htmlToText('R&eacute;initialiser &agrave; &ccedil;a &Eacute;t&eacute; &ntilde; &uuml;ber &szlig;')).toBe('Réinitialiser à ça Été ñ über ß');
+        expect(htmlToText('&AMP; &LT;b&GT;')).toBe('& <b>');
+        expect(htmlToText('&unknown; &constructor;')).toBe('&unknown; &constructor;');
+    });
+
+    it('drops invisible preheader padding', () => {
+        expect(htmlToText('<div>Code: 1234</div><div>&zwnj;&nbsp;&zwnj;&nbsp;&#8203;&shy;</div><p>Thanks</p>')).toBe('Code: 1234\n\nThanks');
+    });
+});
+
+describe('readMessage text part', () => {
+    it('drops zero-width characters from the text part', async () => {
+        const c = creds();
+        respond = (url) => {
+            if (url.endsWith('/token')) return json({ id: 'acc', token: 't' });
+            return json({ id: 'm1', text: 'Code\u200c\u200b 42\ufeff' });
+        };
+        const result = await readMessage(c, 'm1');
+        expect(result.success && result.message.text).toBe('Code 42');
+    });
+});
+
+class FakeContents extends EventEmitter {
+    static next = 1;
+    id = FakeContents.next++;
+    destroyed = false;
+    sent: string[] = [];
+    isDestroyed() { return this.destroyed; }
+    send(channel: string) { this.sent.push(channel); }
+}
+
+function eventStream(signal: AbortSignal | null | undefined) {
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = new ReadableStream<Uint8Array>({ start(c) { controller = c; } });
+    const state = { aborted: false, push: (chunk: string) => controller.enqueue(new TextEncoder().encode(chunk)) };
+    signal?.addEventListener('abort', () => {
+        state.aborted = true;
+        controller.error(new DOMException('aborted', 'AbortError'));
+    });
+    return { response: new Response(stream, { status: 200 }), state };
+}
+
+const flush = async () => {
+    for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve));
+};
+
+const isMercure = (url: string) => url.startsWith('https://mercure.mail.tm/');
+
+describe('watchInbox', () => {
+    beforeEach(() => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('subscribes to the account topic and announces each event, not keep-alive comments', async () => {
+        const c = creds();
+        const contents = new FakeContents();
+        let stream!: ReturnType<typeof eventStream>;
+        respond = (url, init) => {
+            if (url.endsWith('/token')) return json({ id: 'acc7', token: 'tok' });
+            stream = eventStream(init.signal);
+            return stream.response;
+        };
+        watchInbox(contents as any, c, 'changed');
+        await flush();
+
+        const mercure = calls.find(call => isMercure(call.url))!;
+        expect(mercure.url).toBe('https://mercure.mail.tm/.well-known/mercure?topic=%2Faccounts%2Facc7');
+        expect((mercure.init.headers as Record<string, string>).Authorization).toBe('Bearer tok');
+        expect(mercure.init.redirect).toBe('error');
+
+        stream.state.push(': keep-alive\n\n');
+        stream.state.push('id: 1\ndata: {"a"');
+        await flush();
+        expect(contents.sent).toEqual([]);
+        stream.state.push(':1}\n\ndata: {}\n\n');
+        await flush();
+        expect(contents.sent).toEqual(['changed', 'changed']);
+
+        unwatchInbox(contents as any);
+        await flush();
+        expect(stream.state.aborted).toBe(true);
+    });
+
+    it('takes one fresh token after a 401, then backs off instead of looping', async () => {
+        const c = creds();
+        const contents = new FakeContents();
+        let tokens = 0;
+        respond = (url) => {
+            if (url.endsWith('/token')) return json({ id: 'acc', token: `t${++tokens}` });
+            return new Response('', { status: 401 });
+        };
+        watchInbox(contents as any, c, 'changed');
+        await flush();
+        expect(calls.filter(call => isMercure(call.url))).toHaveLength(2);
+        expect(tokens).toBe(2);
+
+        await vi.advanceTimersByTimeAsync(4_999);
+        await flush();
+        expect(calls.filter(call => isMercure(call.url))).toHaveLength(2);
+
+        await vi.advanceTimersByTimeAsync(1);
+        await flush();
+        expect(calls.filter(call => isMercure(call.url)).length).toBeGreaterThan(2);
+        unwatchInbox(contents as any);
+    });
+
+    it('stops when the renderer dies without unmounting the panel', async () => {
+        const c = creds();
+        const contents = new FakeContents();
+        let stream!: ReturnType<typeof eventStream>;
+        respond = (url, init) => {
+            if (url.endsWith('/token')) return json({ id: 'acc', token: 't' });
+            stream = eventStream(init.signal);
+            return stream.response;
+        };
+        watchInbox(contents as any, c, 'changed');
+        await flush();
+        contents.emit('render-process-gone');
+        await flush();
+        expect(stream.state.aborted).toBe(true);
+        expect(contents.listenerCount('destroyed')).toBe(0);
+        expect(contents.listenerCount('render-process-gone')).toBe(0);
+
+        await vi.advanceTimersByTimeAsync(120_000);
+        await flush();
+        expect(calls.filter(call => isMercure(call.url))).toHaveLength(1);
+    });
+
+    it('keeps one pair of listeners however many times an inbox is opened', async () => {
+        const c = creds();
+        const contents = new FakeContents();
+        respond = (url, init) => {
+            if (url.endsWith('/token')) return json({ id: 'acc', token: 't' });
+            return eventStream(init.signal).response;
+        };
+        for (let i = 0; i < 15; i++) watchInbox(contents as any, c, 'changed');
+        await flush();
+        expect(contents.listenerCount('destroyed')).toBe(1);
+        expect(contents.listenerCount('render-process-gone')).toBe(1);
+        unwatchInbox(contents as any);
+        expect(contents.listenerCount('destroyed')).toBe(0);
+    });
+});
+
+describe('forgetInboxSessions', () => {
+    it('drops cached tokens so the next call logs in again', async () => {
+        const c = creds();
+        let tokens = 0;
+        respond = (url) => {
+            if (url.endsWith('/token')) return json({ id: 'acc', token: `t${++tokens}` });
+            return json({ 'hydra:member': [] });
+        };
+        await listMessages(c);
+        forgetInboxSessions();
+        await listMessages(c);
+        expect(tokens).toBe(2);
     });
 });
 

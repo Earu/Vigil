@@ -182,7 +182,7 @@ export async function readMessage(creds: InboxCredentials, id: string): Promise<
     try {
         const m = await authed(creds, s => request(`/messages/${id}`, { token: s.token }));
         const html = Array.isArray(m?.html) ? m.html.filter((part: unknown) => typeof part === 'string').join('\n') : '';
-        const plain = typeof m?.text === 'string' && m.text.trim() ? m.text : htmlToText(html);
+        const plain = typeof m?.text === 'string' && m.text.trim() ? m.text.replace(INVISIBLE, '') : htmlToText(html);
         return {
             success: true,
             message: {
@@ -212,7 +212,34 @@ export async function deleteInbox(creds: InboxCredentials): Promise<{ success: t
     }
 }
 
-const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+const ENTITIES: Record<string, string> = {
+    amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+    ensp: ' ', emsp: ' ', thinsp: ' ', zwnj: '', zwj: '', shy: '', lrm: '', rlm: '',
+    lsquo: '\u2018', rsquo: '\u2019', sbquo: '\u201a', ldquo: '\u201c', rdquo: '\u201d', bdquo: '\u201e',
+    laquo: '\u00ab', raquo: '\u00bb', lsaquo: '\u2039', rsaquo: '\u203a',
+    ndash: '\u2013', mdash: '\u2014', hellip: '\u2026', bull: '\u2022', middot: '\u00b7', prime: '\u2032',
+    copy: '\u00a9', reg: '\u00ae', trade: '\u2122', deg: '\u00b0', sect: '\u00a7', para: '\u00b6',
+    euro: '\u20ac', pound: '\u00a3', yen: '\u00a5', cent: '\u00a2',
+    times: '\u00d7', divide: '\u00f7', plusmn: '\u00b1', iexcl: '\u00a1', iquest: '\u00bf',
+    rarr: '\u2192', larr: '\u2190', uarr: '\u2191', darr: '\u2193',
+    szlig: '\u00df', aelig: '\u00e6', AElig: '\u00c6', oelig: '\u0153', OElig: '\u0152',
+    oslash: '\u00f8', Oslash: '\u00d8', aring: '\u00e5', Aring: '\u00c5',
+    eth: '\u00f0', ETH: '\u00d0', thorn: '\u00fe', THORN: '\u00de',
+};
+
+const ACCENTS: Record<string, string> = { grave: '\u0300', acute: '\u0301', circ: '\u0302', tilde: '\u0303', uml: '\u0308', cedil: '\u0327' };
+
+const ACCENTED_LETTERS = /^([aeiouyncAEIOUYNC])(grave|acute|circ|tilde|uml|cedil)$/;
+
+const INVISIBLE = /[\u00ad\u200b-\u200f\u2060\ufeff]/g;
+
+function namedEntity(name: string): string | undefined {
+    if (Object.hasOwn(ENTITIES, name)) return ENTITIES[name];
+    const lower = name.toLowerCase();
+    if (name === name.toUpperCase() && Object.hasOwn(ENTITIES, lower)) return ENTITIES[lower];
+    const accented = ACCENTED_LETTERS.exec(name);
+    return accented ? (accented[1] + ACCENTS[accented[2]]).normalize('NFC') : undefined;
+}
 
 function decodeEntities(text: string): string {
     return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, code: string) => {
@@ -220,7 +247,7 @@ function decodeEntities(text: string): string {
             const n = code[1] === 'x' || code[1] === 'X' ? parseInt(code.slice(2), 16) : parseInt(code.slice(1), 10);
             return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : whole;
         }
-        return ENTITIES[code.toLowerCase()] ?? whole;
+        return namedEntity(code) ?? whole;
     });
 }
 
@@ -242,6 +269,7 @@ export function htmlToText(html: string): string {
             .replace(/<\/(p|div|tr|li|h[1-6]|table|blockquote)\s*>/gi, '\n')
             .replace(/<[^>]*>/g, '')
     )
+        .replace(INVISIBLE, '')
         .replace(/[ \t\f\v\r]+/g, ' ')
         .replace(/ *\n */g, '\n')
         .replace(/\n{3,}/g, '\n\n')
@@ -251,27 +279,49 @@ export function htmlToText(html: string): string {
 // New-mail notifications over mail.tm's Mercure hub. An event says only that
 // the account changed, so the renderer reloads the list when it hears one.
 // One watch per window at a time: opening another entry's inbox replaces it
-const watches = new Map<number, AbortController>();
+const watches = new Map<number, () => void>();
+
+const sleep = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => {
+    const timer = setTimeout(done, ms);
+    function done() {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', done);
+        resolve();
+    }
+    signal.addEventListener('abort', done);
+});
 
 export function watchInbox(contents: WebContents, creds: InboxCredentials, channel: string): void {
     unwatchInbox(contents);
+    const id = contents.id;
     const abort = new AbortController();
-    watches.set(contents.id, abort);
-    contents.once('destroyed', () => abort.abort());
+    const stop = () => {
+        abort.abort();
+        if (watches.get(id) === stop) watches.delete(id);
+        if (!contents.isDestroyed()) {
+            contents.removeListener('destroyed', stop);
+            contents.removeListener('render-process-gone', stop);
+        }
+    };
+    watches.set(id, stop);
+    contents.once('destroyed', stop);
+    contents.once('render-process-gone', stop);
 
     void (async () => {
         let delay = 5_000;
+        let refreshed = false;
         while (!abort.signal.aborted) {
             try {
-                const s = await session(creds);
+                const s = await session(creds, refreshed);
                 const response = await mailTmFetch(`${MERCURE_URL}?topic=${encodeURIComponent(`/accounts/${s.id}`)}`, {
                     headers: { Authorization: `Bearer ${s.token}`, Accept: 'text/event-stream' },
                     signal: abort.signal,
                 });
-                if (response.status === 401) {
-                    await session(creds, true);
+                if (response.status === 401 && !refreshed) {
+                    refreshed = true;
                     continue;
                 }
+                refreshed = false;
                 if (!response.ok || !response.body) throw new ApiError(response.status);
                 delay = 5_000;
                 const reader = response.body.getReader();
@@ -290,15 +340,19 @@ export function watchInbox(contents: WebContents, creds: InboxCredentials, chann
                     if (buffer.length > 1_000_000) buffer = '';
                 }
             } catch {
+                refreshed = false;
                 if (abort.signal.aborted) return;
             }
-            await new Promise(resolve => setTimeout(resolve, delay));
+            await sleep(delay, abort.signal);
             delay = Math.min(delay * 2, 60_000);
         }
     })();
 }
 
 export function unwatchInbox(contents: WebContents): void {
-    watches.get(contents.id)?.abort();
-    watches.delete(contents.id);
+    watches.get(contents.id)?.();
+}
+
+export function forgetInboxSessions(): void {
+    sessions.clear();
 }
