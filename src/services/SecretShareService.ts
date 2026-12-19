@@ -5,6 +5,7 @@ import { KeepassDatabaseService } from './KeepassDatabaseService';
 import { PasskeyService } from './PasskeyService';
 import { SshAgentService, KEEAGENT_SETTINGS_ATTACHMENT } from './SshAgentService';
 import { TotpService } from './TotpService';
+import { TempInboxService } from './TempInboxService';
 
 // Sharing one entry as a single .html file the recipient opens with nothing
 // installed. The file holds ciphertext and nothing else: what opens it travels
@@ -344,7 +345,7 @@ export class SecretShareService {
 
         for (const field of entry.customFields ?? []) {
             if (this.isShareFieldKey(field.key) || TotpService.isTotpKey(field.key)) continue;
-            if (PasskeyService.isPasskeyFieldKey(field.key)) continue;
+            if (PasskeyService.isPasskeyFieldKey(field.key) || TempInboxService.isInboxFieldKey(field.key)) continue;
             const value = text(field.value);
             if (!value) continue;
             parts.push({

@@ -90,6 +90,7 @@ describe('main process trust boundary', () => {
         expect(callers.sort()).toEqual([
             'electron/src/favicon.ts',
             'electron/src/hibp.ts',
+            'electron/src/temp-inbox.ts',
             'electron/src/updater.ts',
         ]);
         for (const file of callers) {

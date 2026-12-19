@@ -10,7 +10,7 @@ import type { SshKeyInspection } from '../../types/electron';
 import { HaveIBeenPwnedService } from '../../services/HaveIBeenPwnedService';
 import { BreachWarningIcon, SecurityShieldIcon, ExpiredClockIcon } from '../../icons/status/StatusIcons';
 import { UsbKeyIcon } from '../../icons/actions/ActionIcons';
-import { CloseActionIcon, CopyActionIcon, EditActionIcon, OpenUrlActionIcon, GenerateActionIcon, AttachmentActionIcon, DownloadActionIcon, AddActionIcon, ChevronActionIcon, RefreshActionIcon, MonitorActionIcon, ClipboardActionIcon, ImageActionIcon, PasskeyActionIcon, LinkActionIcon, MoveActionIcon, ShareActionIcon } from '../../icons/actions/ActionIcons';
+import { CloseActionIcon, CopyActionIcon, EditActionIcon, OpenUrlActionIcon, GenerateActionIcon, AttachmentActionIcon, DownloadActionIcon, AddActionIcon, ChevronActionIcon, RefreshActionIcon, MonitorActionIcon, ClipboardActionIcon, ImageActionIcon, PasskeyActionIcon, LinkActionIcon, MoveActionIcon, ShareActionIcon, MailActionIcon } from '../../icons/actions/ActionIcons';
 import { PasskeyService } from '../../services/PasskeyService';
 import { ShowPasswordIcon, HidePasswordIcon } from '../../icons/auth/AuthIcons';
 import './EntryDetails.css';
@@ -31,6 +31,8 @@ import { confirmDialog } from '../../services/Dialogs';
 import { SecretShareService, ShareOptions } from '../../services/SecretShareService';
 import { userSettingsService } from '../../services/UserSettingsService';
 import { ShareModal } from './ShareModal';
+import { TempInboxPanel } from './TempInboxPanel';
+import { TempInboxService } from '../../services/TempInboxService';
 
 interface EntryDetailsProps {
 	entry: Entry | null;
@@ -689,18 +691,59 @@ export const EntryDetails = ({ entry, onClose, onSave, isNew = false, onDirtyCha
 		[editedEntry.customFields]
 	);
 
-	// OTP and passkey fields get dedicated UI; keep them out of the generic
-	// custom field list but preserve original indices for the handlers. OTP
-	// keys stay listed when they did not parse, so an unreadable otp value
-	// is visible and can be repaired rather than silently hidden
+	const tempInbox = useMemo(
+		() => TempInboxService.credentialsFromFields(editedEntry.customFields),
+		[editedEntry.customFields]
+	);
+	const [creatingInbox, setCreatingInbox] = useState(false);
+
+	// OTP, passkey and inbox fields get dedicated UI; keep them out of the
+	// generic custom field list but preserve original indices for the
+	// handlers. OTP keys stay listed when they did not parse, so an
+	// unreadable otp value is visible and can be repaired rather than
+	// silently hidden
 	const visibleCustomFields = useMemo(
 		() => editedEntry.customFields
 			.map((field, index) => ({ field, index }))
 			.filter(({ field }) => !(otpConfig && TotpService.isTotpKey(field.key))
 				&& !(passkeyInfo && PasskeyService.isPasskeyFieldKey(field.key))
+				&& !(tempInbox && TempInboxService.isInboxFieldKey(field.key))
 				&& !SecretShareService.isShareFieldKey(field.key)),
-		[editedEntry.customFields, otpConfig, passkeyInfo]
+		[editedEntry.customFields, otpConfig, passkeyInfo, tempInbox]
 	);
+
+	// The address replaces the username; saving the entry keeps the mailbox.
+	// Cancelling the edit leaves an unused mailbox behind at mail.tm, which
+	// costs nothing and holds no data
+	const handleCreateInbox = async () => {
+		if (creatingInbox) return;
+		if (!userSettingsService.getTempInboxNoticeAccepted()) {
+			const accepted = await confirmDialog(
+				'Create a mail.tm inbox for this entry? mail.tm can read its mail, and if the inbox is ever deleted you can no longer reset this password.',
+				'Create Inbox'
+			);
+			if (!accepted) return;
+			userSettingsService.setTempInboxNoticeAccepted();
+		}
+		setCreatingInbox(true);
+		const result = await window.electron!.tempInboxCreate();
+		setCreatingInbox(false);
+		if (!result.success) {
+			(window as any).showToast?.({ message: `Couldn't create inbox: ${result.error}`, type: 'error', duration: 5000 });
+			return;
+		}
+		setEditedEntry(current => ({
+			...current,
+			username: result.address,
+			customFields: TempInboxService.withInbox(current.customFields, { address: result.address, password: result.password }),
+		}));
+	};
+
+	const handleInboxDeleted = () => {
+		const cleaned = { ...editedEntry, customFields: TempInboxService.withoutInbox(editedEntry.customFields) };
+		setEditedEntry(cleaned);
+		onSave(KeepassDatabaseService.prepareEntryForSave(cleaned));
+	};
 
 	const activeShares = useMemo(
 		() => SecretShareService.sharesFromFields(editedEntry.customFields),
@@ -1223,6 +1266,17 @@ export const EntryDetails = ({ entry, onClose, onSave, isNew = false, onDirtyCha
 							readOnly={!isEditing}
 							placeholder="Enter username"
 						/>
+						{isEditing && !tempInbox && (
+							<button
+								className="generate-button"
+								onClick={() => void handleCreateInbox()}
+								disabled={creatingInbox}
+								title="Temporary inbox" aria-label="Temporary inbox"
+								type="button"
+							>
+								<MailActionIcon />
+							</button>
+						)}
 						{isEditing && renderReferenceButton('U')}
 						{!isEditing && editedEntry.username && renderCopyButton(
 							() => copyToClipboard(editedEntry.username, 'Username'),
@@ -1535,6 +1589,10 @@ export const EntryDetails = ({ entry, onClose, onSave, isNew = false, onDirtyCha
 							</button>
 						</div>
 					</div>
+				)}
+
+				{!isEditing && !isNew && tempInbox && (
+					<TempInboxPanel creds={tempInbox} onDeleted={handleInboxDeleted} />
 				)}
 
 				<div className="field-group">

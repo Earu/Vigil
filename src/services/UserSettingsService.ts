@@ -56,6 +56,9 @@ interface UserSettings {
     // machine or the person using it
     replicaId?: string;
     quickUnlockNoticeDismissed?: boolean;
+    // The temporary inbox notice (mail.tm reads the mail, the mailbox may not
+    // last) is shown before the first inbox only
+    tempInboxNoticeAccepted?: boolean;
 }
 
 export const MIN_BACKUP_KEEP = 1;
@@ -162,6 +165,15 @@ class UserSettingsService {
 
     setShareSenderName(name: string): void {
         this.current.shareSenderName = name.slice(0, 64);
+        this.saveSettings();
+    }
+
+    getTempInboxNoticeAccepted(): boolean {
+        return this.current.tempInboxNoticeAccepted ?? false;
+    }
+
+    setTempInboxNoticeAccepted(): void {
+        this.current.tempInboxNoticeAccepted = true;
         this.saveSettings();
     }
 

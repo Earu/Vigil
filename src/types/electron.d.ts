@@ -8,6 +8,31 @@ export type UpdateStatus =
 	| { state: 'downloaded'; version: string }
 	| { state: 'error'; message: string };
 
+export interface TempInboxCredentials {
+	address: string;
+	password: string;
+}
+
+export interface TempInboxMessageSummary {
+	id: string;
+	from: string;
+	subject: string;
+	intro: string;
+	seen: boolean;
+	createdAt: string;
+}
+
+export interface TempInboxMessage {
+	id: string;
+	from: string;
+	subject: string;
+	createdAt: string;
+	// Plain text only: HTML bodies are reduced to text in the main process
+	text: string;
+}
+
+type TempInboxFailure = { success: false; error: string };
+
 export interface SshAgentIdentity {
 	type: string;
 	fingerprint: string;
@@ -230,6 +255,13 @@ export interface IElectronAPI {
 	// Favicon bytes for icon promotion; fails rather than returning placeholders
 	fetchFavicon: (host: string) => Promise<{ success: boolean; data?: Uint8Array; error?: string }>;
 	getFaviconFetching: () => Promise<boolean>;
+	tempInboxCreate: () => Promise<{ success: true; address: string; password: string; id: string } | TempInboxFailure>;
+	tempInboxList: (creds: TempInboxCredentials) => Promise<{ success: true; messages: TempInboxMessageSummary[] } | TempInboxFailure>;
+	tempInboxRead: (creds: TempInboxCredentials, id: string) => Promise<{ success: true; message: TempInboxMessage } | TempInboxFailure>;
+	tempInboxDelete: (creds: TempInboxCredentials) => Promise<{ success: true } | TempInboxFailure>;
+	// New mail is announced on the 'temp-inbox-changed' channel. One watch per window
+	tempInboxWatch: (creds: TempInboxCredentials) => Promise<boolean>;
+	tempInboxUnwatch: () => Promise<void>;
 	setFaviconFetching: (enabled: boolean) => Promise<{ success: boolean; enabled: boolean; error?: string }>;
 	isHardwareKeyPresent: () => Promise<boolean>;
 	listHardwareKeys: () => Promise<{ keys: HardwareKeyInfo[]; blocked: boolean }>;

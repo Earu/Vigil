@@ -39,6 +39,7 @@ import {
 } from './biometrics';
 import { checkEmailBreaches, setHibpApiKey, hasHibpApiKey } from './hibp';
 import { fetchFavicon, isFaviconFetchingEnabled, setFaviconFetchingEnabled } from './favicon';
+import { createInbox, listMessages, readMessage, deleteInbox, watchInbox, unwatchInbox, isCredentials, isMessageId } from './temp-inbox';
 import { isSupported as isContentProtectionSupported, isContentProtectionEnabled, setContentProtectionEnabled } from './content-protection';
 import { isTrayEnabled, setTrayEnabled } from './tray';
 import { getOpenAtLogin, isLoginItemSupported, setOpenAtLogin } from './login-item';
@@ -668,6 +669,35 @@ export function setupIpcHandlers(): void {
     });
 
     handle('get-favicon-fetching', () => isFaviconFetchingEnabled());
+
+    // Temporary inboxes on mail.tm. Each call is the result of a click in the
+    // entry panel, so there is no separate on switch
+    handle('temp-inbox-create', async () => await createInbox());
+
+    handle('temp-inbox-list', async (_, creds: unknown) => {
+        if (!isCredentials(creds)) return { success: false, error: 'Invalid mailbox' };
+        return await listMessages(creds);
+    });
+
+    handle('temp-inbox-read', async (_, creds: unknown, id: unknown) => {
+        if (!isCredentials(creds) || !isMessageId(id)) return { success: false, error: 'Invalid message' };
+        return await readMessage(creds, id);
+    });
+
+    handle('temp-inbox-delete', async (_, creds: unknown) => {
+        if (!isCredentials(creds)) return { success: false, error: 'Invalid mailbox' };
+        return await deleteInbox(creds);
+    });
+
+    handle('temp-inbox-watch', (event, creds: unknown) => {
+        if (!isCredentials(creds)) return false;
+        watchInbox(event.sender, creds, 'temp-inbox-changed');
+        return true;
+    });
+
+    handle('temp-inbox-unwatch', (event) => {
+        unwatchInbox(event.sender);
+    });
 
     handle('set-favicon-fetching', (event, enabled: unknown) => {
         if (typeof enabled !== 'boolean') return { success: false, enabled: isFaviconFetchingEnabled(), error: 'Invalid setting' };
