@@ -254,21 +254,97 @@ function decodeEntities(text: string): string {
 // Enough to read a verification mail, never meant to reproduce the layout.
 // Link targets are kept next to their text, since the link is usually the
 // point of the message
+const RAW_TEXT_ENDS: Record<string, RegExp> = {
+    script: /<\/script[\s/>]/gi,
+    style: /<\/style[\s/>]/gi,
+    title: /<\/title[\s/>]/gi,
+};
+
+const BLOCK_ENDS = new Set(['p', 'div', 'tr', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'blockquote']);
+
+const TAG_OPEN = /<(\/?)([a-z][a-z0-9]*)/iy;
+
+const HREF = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i;
+
+function tagEnd(html: string, from: number): number {
+    let quote = '';
+    let previous = '';
+    for (let i = from; i < html.length; i++) {
+        const c = html[i];
+        if (quote) {
+            if (c === quote) quote = '';
+        } else if (c === '>') {
+            return i;
+        } else if ((c === '"' || c === "'") && previous === '=') {
+            quote = c;
+        }
+        if (!/\s/.test(c)) previous = c;
+    }
+    return -1;
+}
+
 export function htmlToText(html: string): string {
-    return decodeEntities(
-        html
-            .replace(/<(head|style|script|title)\b[\s\S]*?<\/\1\s*>/gi, '')
-            .replace(/<!--[\s\S]*?-->/g, '')
-            .replace(/<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a\s*>/gi, (_, dq, sq, inner) => {
-                const href = (dq ?? sq ?? '').trim();
-                const label = inner.replace(/<[^>]*>/g, '').trim();
-                if (!/^https?:/i.test(href)) return label;
-                return label && label !== href ? `${label} (${href})` : href;
-            })
-            .replace(/<br\s*\/?>/gi, '\n')
-            .replace(/<\/(p|div|tr|li|h[1-6]|table|blockquote)\s*>/gi, '\n')
-            .replace(/<[^>]*>/g, '')
-    )
+    const parts: string[] = [];
+    let link: { href: string; start: number } | null = null;
+    const closeLink = () => {
+        if (!link) return;
+        const label = parts.splice(link.start).join('').trim();
+        parts.push(label && label !== link.href ? `${label} (${link.href})` : link.href);
+        link = null;
+    };
+
+    let i = 0;
+    while (i < html.length) {
+        const lt = html.indexOf('<', i);
+        if (lt < 0) {
+            parts.push(decodeEntities(html.slice(i)));
+            break;
+        }
+        if (lt > i) parts.push(decodeEntities(html.slice(i, lt)));
+
+        if (html.startsWith('<!--', lt)) {
+            const end = html.indexOf('-->', lt + 4);
+            i = end < 0 ? html.length : end + 3;
+            continue;
+        }
+
+        TAG_OPEN.lastIndex = lt;
+        const tag = TAG_OPEN.exec(html);
+        if (!tag) {
+            if (/[!?/]/.test(html[lt + 1] ?? '')) {
+                const end = html.indexOf('>', lt);
+                i = end < 0 ? html.length : end + 1;
+            } else {
+                parts.push('<');
+                i = lt + 1;
+            }
+            continue;
+        }
+
+        const end = tagEnd(html, TAG_OPEN.lastIndex);
+        if (end < 0) break;
+        i = end + 1;
+        const closing = tag[1] === '/';
+        const name = tag[2].toLowerCase();
+
+        if (!closing && Object.hasOwn(RAW_TEXT_ENDS, name)) {
+            const close = RAW_TEXT_ENDS[name];
+            close.lastIndex = i;
+            const found = close.exec(html);
+            const closeEnd = found ? tagEnd(html, found.index + 2) : -1;
+            i = closeEnd < 0 ? html.length : closeEnd + 1;
+        } else if (name === 'a') {
+            closeLink();
+            const attr = closing ? null : HREF.exec(html.slice(lt, end));
+            const href = attr ? decodeEntities(attr[1] ?? attr[2] ?? attr[3]).trim() : '';
+            if (/^https?:/i.test(href)) link = { href, start: parts.length };
+        } else if (name === 'br' || (closing && BLOCK_ENDS.has(name))) {
+            parts.push('\n');
+        }
+    }
+    closeLink();
+
+    return parts.join('')
         .replace(INVISIBLE, '')
         .replace(/[ \t\f\v\r]+/g, ' ')
         .replace(/ *\n */g, '\n')

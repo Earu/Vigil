@@ -164,6 +164,23 @@ describe('htmlToText', () => {
         expect(htmlToText('&unknown; &constructor;')).toBe('&unknown; &constructor;');
     });
 
+    it('drops markup the browser would not show', () => {
+        expect(htmlToText('Hi<script>steal()')).toBe('Hi');
+        expect(htmlToText('<!-- <script> -->Hello<!DOCTYPE html><?xml x?>')).toBe('Hello');
+        expect(htmlToText('<style>a{}</STYLE >one<title/>two</title>')).toBe('one');
+        expect(htmlToText('Hello<div class="x')).toBe('Hello');
+    });
+
+    it('keeps text a bare less-than sign starts', () => {
+        expect(htmlToText('1 < 2 <b>bold</b> 3 > 2 <3')).toBe('1 < 2 bold 3 > 2 <3');
+    });
+
+    it('reads links whose attributes hold a greater-than sign or no quotes', () => {
+        expect(htmlToText('<a title="a>b" href="https://a.test/?x=1&amp;y=2">go</a>')).toBe('go (https://a.test/?x=1&y=2)');
+        expect(htmlToText("<a data-href='https://no.test' href=https://a.test>go</a> after")).toBe('go (https://a.test) after');
+        expect(htmlToText('<a href="https://a.test">one<a href="https://b.test">two')).toBe('one (https://a.test)two (https://b.test)');
+    });
+
     it('drops invisible preheader padding', () => {
         expect(htmlToText('<div>Code: 1234</div><div>&zwnj;&nbsp;&zwnj;&nbsp;&#8203;&shy;</div><p>Thanks</p>')).toBe('Code: 1234\n\nThanks');
     });
